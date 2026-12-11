@@ -24,6 +24,38 @@ APP_VERSION = next(
     "0+unknown",
 )
 DEFAULT_MAX_ATTACHMENT_SIZE_MB = 100
+ANSI_RED = "\033[31m"
+ANSI_RESET = "\033[0m"
+
+
+def print_error(message, stream=None):
+    stream = stream or sys.stdout
+    if (
+        os.environ.get("NO_COLOR") is None
+        and hasattr(stream, "isatty")
+        and stream.isatty()
+    ):
+        print(f"{ANSI_RED}{message}{ANSI_RESET}", file=stream)
+    else:
+        print(message, file=stream)
+
+
+class ColoredConsoleFormatter(logging.Formatter):
+    def __init__(self, fmt=None, stream=None):
+        super().__init__(fmt)
+        self.stream = stream
+
+    def format(self, record):
+        rendered = super().format(record)
+        stream_supports_color = (
+            self.stream is not None
+            and os.environ.get("NO_COLOR") is None
+            and hasattr(self.stream, "isatty")
+            and self.stream.isatty()
+        )
+        if record.levelno >= logging.ERROR and stream_supports_color:
+            return f"{ANSI_RED}{rendered}{ANSI_RESET}"
+        return rendered
 
 
 class SessionLogFilter(logging.Filter):
@@ -60,6 +92,18 @@ def update_run_state(status, **updates):
     temporary_path.replace(STATE_PATH)
 
 
+def load_run_state():
+    if not STATE_PATH.exists():
+        return
+    try:
+        saved_state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        RUNTIME.logger.warning("Could not load the previous run state: %s", error)
+        return
+    if isinstance(saved_state, dict):
+        RUNTIME.run_state.update(saved_state)
+
+
 def configure_logging():
     LOG_DIR.mkdir(exist_ok=True)
     logger = RUNTIME.logger
@@ -83,7 +127,12 @@ def configure_logging():
     handler.addFilter(SessionLogFilter())
     logger.addHandler(handler)
     console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+    console_handler.setFormatter(
+        ColoredConsoleFormatter(
+            "%(levelname)s: %(message)s",
+            stream=sys.stdout,
+        )
+    )
     console_handler.addFilter(ConsoleVisibilityFilter())
     logger.addHandler(console_handler)
     logger.setLevel(logging.INFO)
@@ -180,7 +229,7 @@ def view_changelog():
     input("Press Enter to continue...")
 
 
-def read_console_input_or_function_key(prompt):
+def read_console_input_or_function_key(prompt, previous_value=None):
     if os.name != "nt":
         return input(prompt).strip()
 
@@ -204,6 +253,12 @@ def read_console_input_or_function_key(prompt):
             if scan_code == 62:
                 print()
                 return "F4"
+            if scan_code == 72 and previous_value:
+                while characters:
+                    characters.pop()
+                    print("\b \b", end="", flush=True)
+                characters.extend(previous_value)
+                print(previous_value, end="", flush=True)
             continue
         if character in {"\r", "\n"}:
             print()
@@ -268,12 +323,16 @@ def add_organization_configuration():
 
 
 def get_jira_issue_key():
+    load_run_state()
     while True:
         valid_prefixes = " / ".join(
             sorted(prefix.upper() for prefix in RUNTIME.config.ado_configs.keys())
         )
+        previous_value = RUNTIME.run_state.get("jira_issue_key")
         value = read_console_input_or_function_key(
-            f"Jira issue key ({valid_prefixes}; F1 README; F2 add organization; F3 changelog): "
+            f"Jira issue key ({valid_prefixes}; F1 README; F2 add organization; "
+            f"F3 changelog; up arrow retry): ",
+            previous_value=previous_value if isinstance(previous_value, str) else None,
         )
         if value.upper() == "F1":
             view_readme()

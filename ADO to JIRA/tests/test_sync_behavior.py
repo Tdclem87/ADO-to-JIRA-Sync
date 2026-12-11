@@ -20,6 +20,72 @@ from transforms import get_attachment_filename, jira_comment_matching_text
 
 
 class ConfigurationSetupTests(unittest.TestCase):
+    def test_up_arrow_restores_previous_jira_issue_key_on_windows(self):
+        fake_msvcrt = Mock()
+        fake_msvcrt.getwch.side_effect = ["\xe0", "H", "\r"]
+
+        terminal = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(config.os, "name", "nt"))
+            stack.enter_context(patch.dict(sys.modules, {"msvcrt": fake_msvcrt}))
+            stack.enter_context(patch.object(sys, "stdout", terminal))
+
+            value = config.read_console_input_or_function_key(
+                "Jira issue key: ",
+                previous_value="MBSD-123",
+            )
+
+        self.assertEqual(value, "MBSD-123")
+        self.assertIn("MBSD-123", terminal.getvalue())
+
+    def test_print_error_uses_red_ansi_in_interactive_console(self):
+        terminal = io.StringIO()
+        terminal.isatty = lambda: True
+
+        config.print_error("Access Denied", stream=terminal)
+
+        self.assertEqual(
+            terminal.getvalue(),
+            f"{config.ANSI_RED}Access Denied{config.ANSI_RESET}\n",
+        )
+
+    def test_print_error_is_plain_when_output_is_not_interactive(self):
+        output = io.StringIO()
+
+        config.print_error("Access Denied", stream=output)
+
+        self.assertEqual(output.getvalue(), "Access Denied\n")
+
+    def test_expired_ado_pat_error_references_readme_and_variable(self):
+        work_item = {
+            "work_item_id": 510621,
+            "prefix": "MBSD",
+        }
+        response = requests.Response()
+        response.status_code = 401
+        error = requests.HTTPError("Access Denied: The PAT has expired.", response=response)
+
+        message = sync_service._format_ado_retrieval_error(work_item, error)
+
+        self.assertIn("AZDO_MBSD_PAT", message)
+        self.assertIn("Update an expired Azure DevOps PAT", message)
+        self.assertIn("README.md", message)
+        self.assertIn("The PAT has expired", message)
+
+    def test_non_authentication_ado_error_keeps_original_message(self):
+        work_item = {
+            "work_item_id": 510621,
+            "prefix": "MBSD",
+        }
+        error = requests.Timeout("The Azure DevOps request timed out")
+
+        message = sync_service._format_ado_retrieval_error(work_item, error)
+
+        self.assertEqual(
+            message,
+            "ADO work item 510621: The Azure DevOps request timed out",
+        )
+
     def test_initial_setup_collects_organizations_until_f4(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             config_path = Path(temporary_directory) / "config.json"

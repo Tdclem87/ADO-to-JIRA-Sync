@@ -1,4 +1,10 @@
-from config import AUDIT_DIR, LEDGER_PATH, configure_logging, update_run_state
+from config import (
+    AUDIT_DIR,
+    LEDGER_PATH,
+    configure_logging,
+    print_error,
+    update_run_state,
+)
 from models import RUNTIME
 from network import create_http_session
 from sync_ledger import SyncLedger
@@ -40,12 +46,16 @@ def main():
             **partial_summary,
         )
         RUNTIME.logger.exception("Run stopped with error: %s", error)
-        print("\nSync stopped with failure(s):")
-        print(f"Failures: {len(failure_details)}")
+        print_error("\nSync stopped with failure(s):")
+        print_error(f"Failures: {len(failure_details)}")
         for name, count in partial_summary.items():
-            print(f"{name.replace('_', ' ').capitalize()}: {count}")
+            label = name.replace("_", " ").capitalize()
+            if name in {"failures", "failure_count"}:
+                print_error(f"{label}: {count}")
+            else:
+                print(f"{label}: {count}")
         for failure in failure_details:
-            print(f"- {failure}")
+            print_error(f"- {failure}")
     finally:
         try:
             audit_path = RUNTIME.ledger.export_run(RUNTIME.run_id)

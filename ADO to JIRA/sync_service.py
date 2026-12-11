@@ -17,6 +17,7 @@ from config import (
     ensure_setup,
     get_jira_issue_key,
     get_required_environment_variable,
+    print_error,
     update_run_state,
 )
 from models import RUNTIME
@@ -265,6 +266,38 @@ def _record_failure(failures, message, jira_issue_key, event_type, **source):
     LOGGER.error("%s", message)
     if RUNTIME.config.failure_mode == "stop":
         raise RuntimeError(f"Stopped on first sync error: {message}")
+
+
+def _format_ado_retrieval_error(work_item, error):
+    work_item_id = work_item["work_item_id"]
+    pat_env_var = f"AZDO_{work_item['prefix'].upper()}_PAT"
+    original_message = str(error)
+    response = getattr(error, "response", None)
+    status_code = getattr(error, "status_code", None)
+    if status_code is None and response is not None:
+        status_code = getattr(response, "status_code", None)
+
+    lower_message = original_message.lower()
+    access_error = status_code in {401, 403} or any(
+        marker in lower_message
+        for marker in (
+            "access denied",
+            "unauthorized",
+            "authentication failed",
+            "personal access token",
+            "tf400813",
+        )
+    )
+    if access_error:
+        return (
+            f"ADO work item {work_item_id}: Azure DevOps rejected the Personal "
+            f"Access Token (PAT) for {pat_env_var}. It may be expired, invalid, "
+            f"or lacking Work Items read permission. "
+            f"Refer to README.md under \"Update an expired Azure DevOps PAT\" "
+            f"for steps to create and save a replacement, then restart the launcher. "
+            f"Original error: {original_message}"
+        )
+    return f"ADO work item {work_item_id}: {original_message}"
 
 
 def write_comments_csv(comments):
@@ -570,7 +603,7 @@ def run_sync():
         except requests.RequestException as error:
             _record_failure(
                 failures,
-                f"ADO work item {work_item_id}: {error}",
+                _format_ado_retrieval_error(work_item, error),
                 jira_issue_key,
                 "work_item_retrieval",
                 source_org=work_item["organization_url"],
@@ -580,7 +613,7 @@ def run_sync():
             LOGGER.exception("Unexpected error retrieving work item %s.", work_item_id)
             _record_failure(
                 failures,
-                f"ADO work item {work_item_id}: {error}",
+                _format_ado_retrieval_error(work_item, error),
                 jira_issue_key,
                 "work_item_retrieval",
                 source_org=work_item["organization_url"],
@@ -1532,9 +1565,12 @@ def run_sync():
     print(f"Attachments uploaded: {uploaded_attachment_count}")
     print(f"Attachments reconciled after retry: {reconciled_attachment_count}")
     print(f"Attachments linked as fallbacks: {linked_attachment_count}")
-    print(f"Failures: {len(failures)}")
+    if failures:
+        print_error(f"Failures: {len(failures)}")
+    else:
+        print(f"Failures: {len(failures)}")
     for failure in failures:
-        print(f"- {failure}")
+        print_error(f"- {failure}")
     run_summary = {
         "posted_comments": posted_count,
         "posted_status_comments": status_posted_count,

@@ -4,8 +4,16 @@ Notable user-visible changes are recorded here for each release.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-11
+
+### Added
+
+- The Jira issue prompt can restore the previous ticket with the Up arrow, including across launcher restarts.
+- README instructions explain how to replace an expired Azure DevOps PAT.
+
 ### Changed
 
+- Console failure messages are displayed in red, and Azure DevOps authentication failures now identify the relevant PAT variable and point to the README instructions.
 - Windows launchers create a local Python environment, check for pip updates, and install requirements automatically.
 - First-run setup collects organization prefixes and URLs until `F4` is pressed instead of asking for an organization count.
 - Jira issue summaries and ADO work-item matches display automatically, followed by the preflight and a clear post-to-Jira confirmation.

@@ -147,6 +147,30 @@ Add these values in Windows as user or system environment variables:
 - `JIRA_API_TOKEN` - your Jira API token
 - `AZDO_<PREFIX>_PAT` - one PAT for each configured organization prefix
 
+### Update an expired Azure DevOps PAT
+
+Use this process when Azure DevOps reports `Access Denied`, `Unauthorized`, or that the Personal Access Token has expired:
+
+1. Sign in to the Azure DevOps organization.
+2. Select your profile icon, then **User settings** > **Personal access tokens**.
+3. Open the expired PAT and use **Regenerate** if available, or select **New Token** to create a replacement.
+4. Give the replacement the same organization and the minimum **Work Items** read access required by the sync.
+5. Copy the replacement immediately. Azure DevOps will not show it again.
+6. Press the Windows key and search for `environment variables`.
+7. Open **Edit the system environment variables**, select **Environment Variables**, and find the variable named for the Jira prefix, such as `AZDO_MBSD_PAT` or `AZDO_ONSD_PAT`.
+8. Edit that variable and replace its value with the new PAT. Do not add a second variable with the same name.
+9. Select **OK** on each window to save the change.
+10. Close and reopen PowerShell, Command Prompt, or VS Code so the new value is loaded.
+11. Restart the sync launcher and run the sync again.
+
+For temporary verification from PowerShell, you can set the variable for the current window:
+
+```powershell
+$env:AZDO_MBSD_PAT = "your-new-azure-devops-pat"
+```
+
+Temporary values apply only to the current window. Restart the window or use the Windows Environment Variables UI for a permanent update.
+
 Example:
 
 ```powershell
@@ -214,6 +238,8 @@ Generated Jira comments use clear headings, regular-weight details, and a muted 
 Non-status field update comments include the Azure DevOps field names, previous and new values, revision, and editor. HTML field values such as descriptions are converted to readable plain text, and formatting-only changes that render identically are omitted. State and audit-only fields are omitted because status comments already cover state changes. The initial work item creation revision is not treated as a field update. The first sync checks the latest revision; later runs process new revisions incrementally and retry any revision left pending by a prior failure.
 
 At the Jira issue-key prompt, press `F1` to display this README, `F2` to add an Azure DevOps organization, or `F3` to display the changelog. The `F2` flow asks for a Jira project-key prefix and Azure DevOps organization URL, then saves that mapping to the local `config.json` while retaining the existing Jira account settings. Add the new prefix's PAT to Windows as `AZDO_<PREFIX>_PAT` and restart the launcher so it can read the new environment variable. On non-Windows terminals, enter `F1`, `F2`, or `F3` as text instead of pressing the function key.
+
+Press the Up arrow at the Jira issue-key prompt to retry the ticket number used by the previous sync. The last ticket is restored in the prompt so it can be accepted with Enter or edited before the next run.
 
 During first-time setup, enter each organization's project-key prefix and URL in turn; there is no organization-count prompt. Press `F4` after the last organization to continue to the Jira settings. On non-Windows terminals, enter `F4` as text.
 
