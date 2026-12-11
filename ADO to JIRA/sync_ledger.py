@@ -49,6 +49,66 @@ class SyncLedger:
             )
             """
         )
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS created_issues (
+                source_org TEXT NOT NULL,
+                work_item_id TEXT NOT NULL,
+                project_key TEXT NOT NULL,
+                jira_issue_key TEXT NOT NULL,
+                marker TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (source_org, work_item_id, project_key)
+            )
+            """
+        )
+        self.connection.commit()
+
+    def get_created_issue(self, source_org, work_item_id, project_key):
+        row = self.connection.execute(
+            """
+            SELECT jira_issue_key, marker FROM created_issues
+            WHERE source_org = ? AND work_item_id = ? AND project_key = ?
+            """,
+            (source_org, str(work_item_id), project_key),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def save_created_issue(
+        self, source_org, work_item_id, project_key, jira_issue_key, marker
+    ):
+        self.connection.execute(
+            """
+            INSERT INTO created_issues (
+                source_org, work_item_id, project_key, jira_issue_key, marker, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (source_org, work_item_id, project_key) DO UPDATE SET
+                jira_issue_key = excluded.jira_issue_key,
+                marker = excluded.marker,
+                updated_at = excluded.updated_at
+            """,
+            (
+                source_org,
+                str(work_item_id),
+                project_key,
+                jira_issue_key,
+                marker,
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        self.connection.commit()
+
+    def delete_created_issue(
+        self, source_org, work_item_id, project_key, jira_issue_key
+    ):
+        self.connection.execute(
+            """
+            DELETE FROM created_issues
+            WHERE source_org = ? AND work_item_id = ? AND project_key = ?
+              AND jira_issue_key = ?
+            """,
+            (source_org, str(work_item_id), project_key, jira_issue_key),
+        )
         self.connection.commit()
 
     def get_event(

@@ -2,6 +2,7 @@ import json
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 from requests_toolbelt.multipart.encoder import MultipartEncoder
@@ -10,7 +11,7 @@ from models import RUNTIME
 from transforms import get_attachment_filename, get_jira_comment_text, jira_text_nodes
 
 
-def _jira_comment_error_details(response):
+def _jira_response_error_details(response):
     try:
         payload = response.json()
     except ValueError:
@@ -31,17 +32,21 @@ def _jira_comment_error_details(response):
     return ""
 
 
-def _raise_for_jira_comment_response(response):
+def _raise_for_jira_response(response):
     try:
         response.raise_for_status()
     except requests.HTTPError as error:
-        details = _jira_comment_error_details(response)
+        details = _jira_response_error_details(response)
         if not details:
             raise
         raise requests.HTTPError(
             f"{error}; Jira response details: {details}",
             response=response,
         ) from error
+
+
+def _raise_for_jira_comment_response(response):
+    _raise_for_jira_response(response)
 
 
 def _post_with_rate_limit_retry(url, data_factory=None, **kwargs):
@@ -139,6 +144,137 @@ def get_jira_issue_data(issue_key, jira_api_token, include_comments=True):
         attachments,
         comments,
     )
+
+
+def get_jira_project_issue_types(project_key, jira_api_token):
+    config = RUNTIME.config
+    project_response = RUNTIME.session.get(
+        f"{config.jira_base_url}/rest/api/3/project/{quote(project_key, safe='')}",
+        auth=(config.jira_email, jira_api_token),
+        headers={"Accept": "application/json"},
+        timeout=30,
+    )
+    project_response.raise_for_status()
+    project_id = project_response.json().get("id")
+    if not project_id:
+        raise RuntimeError(f"Jira did not return an ID for project {project_key}.")
+
+    response = RUNTIME.session.get(
+        f"{config.jira_base_url}/rest/api/3/issuetype/project",
+        params={"projectId": project_id},
+        auth=(config.jira_email, jira_api_token),
+        headers={"Accept": "application/json"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    issue_types = response.json()
+    if not isinstance(issue_types, list):
+        raise RuntimeError(
+            f"Jira returned an invalid issue-type list for project {project_key}."
+        )
+    return issue_types
+
+
+def get_jira_issue_create_field_metadata(
+    project_key, issue_type_id, jira_api_token
+):
+    config = RUNTIME.config
+    fields = []
+    start_at = 0
+    while True:
+        response = RUNTIME.session.get(
+            f"{config.jira_base_url}/rest/api/3/issue/createmeta/"
+            f"{quote(project_key, safe='')}/issuetypes/{quote(str(issue_type_id), safe='')}",
+            params={"startAt": start_at, "maxResults": 100},
+            auth=(config.jira_email, jira_api_token),
+            headers={"Accept": "application/json"},
+            timeout=30,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if isinstance(payload, list):
+            page_fields = payload
+            is_last = True
+            total = len(page_fields)
+        elif isinstance(payload, dict) and isinstance(payload.get("values"), list):
+            page_fields = payload["values"]
+            is_last = payload.get("isLast") is True
+            total = payload.get("total")
+        elif isinstance(payload, dict) and isinstance(payload.get("fields"), list):
+            page_fields = payload["fields"]
+            is_last = payload.get("isLast") is True
+            total = payload.get("total")
+        elif isinstance(payload, dict) and isinstance(payload.get("fields"), dict):
+            return [
+                {"fieldId": field_id, **field_details}
+                for field_id, field_details in payload["fields"].items()
+            ]
+        else:
+            raise RuntimeError(
+                f"Jira returned invalid create-field metadata for {project_key}."
+            )
+
+        fields.extend(page_fields)
+        start_at += len(page_fields)
+        if (
+            not page_fields
+            or is_last
+            or (total is not None and start_at >= int(total))
+            or total is None
+        ):
+            return fields
+
+
+def find_jira_issues_by_label(project_key, label, jira_api_token):
+    config = RUNTIME.config
+    response = RUNTIME.session.get(
+        f"{config.jira_base_url}/rest/api/3/search/jql",
+        params={
+            "jql": f'project = "{project_key}" AND labels = "{label}"',
+            "maxResults": 2,
+            "fields": "key",
+        },
+        auth=(config.jira_email, jira_api_token),
+        headers={"Accept": "application/json"},
+        timeout=30,
+    )
+    response.raise_for_status()
+    issues = response.json().get("issues", [])
+    return [issue["key"] for issue in issues if issue.get("key")]
+
+
+def create_jira_issue(
+    project_key,
+    issue_type_id,
+    summary,
+    description,
+    label,
+    jira_api_token,
+    additional_fields=None,
+):
+    config = RUNTIME.config
+    fields = {
+        "project": {"key": project_key},
+        "issuetype": {"id": str(issue_type_id)},
+        "summary": summary,
+        "description": description,
+        "labels": [label],
+    }
+    fields.update(additional_fields or {})
+    response = RUNTIME.session.post(
+        f"{config.jira_base_url}/rest/api/3/issue",
+        auth=(config.jira_email, jira_api_token),
+        headers={"Accept": "application/json", "Content-Type": "application/json"},
+        json={
+            "fields": fields
+        },
+        timeout=30,
+    )
+    _raise_for_jira_response(response)
+    issue_key = response.json().get("key")
+    if not issue_key:
+        raise RuntimeError("Jira created an issue but did not return its issue key.")
+    return issue_key
 
 
 def _find_new_jira_attachment(

@@ -30,6 +30,246 @@ class CommentTextParser(HTMLParser):
         return "\n".join(line for line in lines if line)
 
 
+class JiraDescriptionParser(HTMLParser):
+    VOID_TAGS = {
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    }
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = {"tag": "root", "attrs": {}, "children": []}
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag, attrs):
+        node = {"tag": tag, "attrs": dict(attrs), "children": []}
+        self.stack[-1]["children"].append(node)
+        if tag not in self.VOID_TAGS:
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self.stack[-1]["children"].append(
+            {"tag": tag, "attrs": dict(attrs), "children": []}
+        )
+
+    def handle_endtag(self, tag):
+        for index in range(len(self.stack) - 1, 0, -1):
+            if self.stack[index]["tag"] == tag:
+                del self.stack[index:]
+                return
+
+    def handle_data(self, data):
+        self.stack[-1]["children"].append(data)
+
+
+_JIRA_BLOCK_TAGS = {
+    "blockquote",
+    "div",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "li",
+    "ol",
+    "p",
+    "pre",
+    "table",
+    "tr",
+    "ul",
+}
+_JIRA_MARKDOWN_EMPHASIS = re.compile(r"\*\*[^*]+\*\*|\*[^*]+\*")
+
+
+def _jira_adf_text_nodes(text, marks):
+    text = re.sub(r"\s+", " ", text)
+    if not text:
+        return []
+
+    nodes = []
+    position = 0
+    for match in _JIRA_MARKDOWN_EMPHASIS.finditer(text):
+        if match.start() > position:
+            nodes.append(
+                _jira_adf_text_node(text[position:match.start()], marks)
+            )
+        matched_text = match.group()
+        if matched_text.startswith("**"):
+            content = matched_text[2:-2]
+            mark = {"type": "strong"}
+        else:
+            content = matched_text[1:-1]
+            mark = {"type": "em"}
+        matched_marks = list(marks)
+        if mark not in matched_marks:
+            matched_marks.append(mark)
+        nodes.append(_jira_adf_text_node(content, matched_marks))
+        position = match.end()
+    if position < len(text):
+        nodes.append(_jira_adf_text_node(text[position:], marks))
+    return [node for node in nodes if node["text"]]
+
+
+def _jira_adf_text_node(text, marks):
+    node = {"type": "text", "text": text}
+    if marks:
+        node["marks"] = marks
+    return node
+
+
+def _jira_adf_inline_content(children, marks=None):
+    marks = list(marks or [])
+    content = []
+    mark_types = {
+        "b": "strong",
+        "strong": "strong",
+        "i": "em",
+        "em": "em",
+        "u": "underline",
+        "del": "strike",
+        "s": "strike",
+        "strike": "strike",
+        "code": "code",
+    }
+    for child in children:
+        if isinstance(child, str):
+            content.extend(_jira_adf_text_nodes(child, marks))
+            continue
+
+        tag = child["tag"]
+        if tag == "br":
+            content.append({"type": "hardBreak"})
+            continue
+        if tag == "img":
+            content.extend(
+                _jira_adf_text_nodes(child["attrs"].get("alt", ""), marks)
+            )
+            continue
+
+        child_marks = list(marks)
+        mark_type = mark_types.get(tag)
+        if mark_type:
+            mark = {"type": mark_type}
+            if mark not in child_marks:
+                child_marks.append(mark)
+        elif tag == "a" and child["attrs"].get("href"):
+            child_marks.append(
+                {"type": "link", "attrs": {"href": child["attrs"]["href"]}}
+            )
+        content.extend(_jira_adf_inline_content(child["children"], child_marks))
+
+    if content and content[0]["type"] == "text":
+        content[0]["text"] = content[0]["text"].lstrip()
+    if content and content[-1]["type"] == "text":
+        content[-1]["text"] = content[-1]["text"].rstrip()
+    return [node for node in content if node["type"] != "text" or node["text"]]
+
+
+def _jira_adf_blocks(children):
+    blocks = []
+    inline_children = []
+
+    def flush_inline():
+        inline_content = _jira_adf_inline_content(inline_children)
+        if inline_content:
+            blocks.append({"type": "paragraph", "content": inline_content})
+        inline_children.clear()
+
+    for child in children:
+        if isinstance(child, str):
+            if child.strip():
+                inline_children.append(child)
+            continue
+        if child["tag"] in _JIRA_BLOCK_TAGS:
+            flush_inline()
+            blocks.extend(_jira_adf_node_blocks(child))
+        else:
+            inline_children.append(child)
+    flush_inline()
+    return blocks
+
+
+def _jira_adf_node_blocks(node):
+    tag = node["tag"]
+    children = node["children"]
+    if tag in {"ul", "ol"}:
+        items = []
+        for child in children:
+            if isinstance(child, str):
+                if child.strip():
+                    item_blocks = _jira_adf_blocks([child])
+                    items.append({"type": "listItem", "content": item_blocks})
+            elif child["tag"] == "li":
+                item_blocks = _jira_adf_blocks(child["children"])
+                if item_blocks:
+                    items.append({"type": "listItem", "content": item_blocks})
+        if items:
+            list_type = "bulletList" if tag == "ul" else "orderedList"
+            return [{"type": list_type, "content": items}]
+        return []
+    if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+        content = _jira_adf_inline_content(children)
+        if content:
+            return [
+                {
+                    "type": "heading",
+                    "attrs": {"level": int(tag[1])},
+                    "content": content,
+                }
+            ]
+        return []
+    if tag == "blockquote":
+        blocks = _jira_adf_blocks(children)
+        return [{"type": "blockquote", "content": blocks}] if blocks else []
+    if tag == "pre":
+        text = "".join(_jira_adf_plain_text(child) for child in children)
+        return [{"type": "codeBlock", "content": [{"type": "text", "text": text}]}]
+
+    if tag in {"p", "div"} and not any(
+        not isinstance(child, str) and child["tag"] in _JIRA_BLOCK_TAGS
+        for child in children
+    ):
+        content = _jira_adf_inline_content(children)
+        return [{"type": "paragraph", "content": content}] if content else []
+    return _jira_adf_blocks(children)
+
+
+def _jira_adf_plain_text(node):
+    if isinstance(node, str):
+        return node
+    return "".join(_jira_adf_plain_text(child) for child in node["children"])
+
+
+def ado_html_to_jira_adf_content(value):
+    text = str(value or "")
+    if not text.strip():
+        return []
+    if not re.search(r"</?[A-Za-z][^>]*>", text):
+        return [
+            {"type": "paragraph", "content": _jira_adf_inline_content([line])}
+            for line in text.splitlines()
+            if line.strip()
+        ]
+
+    parser = JiraDescriptionParser()
+    parser.feed(text)
+    parser.close()
+    return _jira_adf_blocks(parser.root["children"])
+
+
 class AttachmentLinkParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)

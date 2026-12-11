@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="920" viewBox="0 0 1500 920" role="img" aria-labelledby="title desc">
+  <title id="title">Jira ticket creation, version 1.2.0</title>
+  <desc id="desc">Sanitized terminal example showing selection of one ADO work item, the Jira creation preview, and y confirmation.</desc>
+  <rect width="1500" height="920" fill="#111820"/>
+  <rect x="22" y="22" width="1456" height="876" rx="8" fill="#171f29" stroke="#354252" stroke-width="2"/>
+  <rect x="22" y="22" width="1456" height="56" rx="8" fill="#202b37"/>
+  <circle cx="52" cy="50" r="7" fill="#ff6b64"/>
+  <circle cx="78" cy="50" r="7" fill="#f4bd50"/>
+  <circle cx="104" cy="50" r="7" fill="#60c689"/>
+  <text x="750" y="57" text-anchor="middle" fill="#aab7c5" font-family="Consolas, 'Courier New', monospace" font-size="18">Azure DevOps to Jira Sync</text>
+  <g font-family="Consolas, 'Courier New', monospace" font-size="19" xml:space="preserve">
+    <text x="54" y="122" fill="#79d99a" font-size="22" font-weight="700">PS C:\ADO-to-Jira&gt; Jira ticket creation - Version 1.2.0</text>
+    <text x="54" y="166" fill="#f2f5f7">Jira issue key (DEMO / TEST; F1 README; F2 add organization; F3 changelog; C create ticket): C</text>
+    <text x="54" y="198" fill="#f2f5f7">Azure DevOps prefix (DEMO / TEST): DEMO</text>
+    <text x="54" y="230" fill="#f2f5f7">ADO work item ID: 1001</text>
+    <text x="54" y="286" fill="#79d99a" font-size="21" font-weight="700">Jira ticket creation preview</text>
+    <text x="54" y="322" fill="#f2f5f7">Azure DevOps organization prefix: DEMO</text>
+    <text x="54" y="352" fill="#f2f5f7">ADO work item: 1001</text>
+    <text x="54" y="382" fill="#f2f5f7">Jira project: DEMO</text>
+    <text x="54" y="412" fill="#f2f5f7">Jira issue type: Change</text>
+    <text x="54" y="442" fill="#f2f5f7">Summary: PBI 1001 - Registration request</text>
+    <text x="54" y="482" fill="#f2f5f7">Description:</text>
+    <text x="74" y="512" fill="#aab7c5">ADO work item 1001: https://dev.azure.com/example-org/_workitems/edit/1001</text>
+    <text x="74" y="542" fill="#f2f5f7">Description</text>
+    <text x="74" y="572" fill="#f2f5f7">Scope: Remove outdated report columns.</text>
+    <text x="74" y="602" fill="#f2f5f7">Acceptance Criteria: USD-related columns are hidden.</text>
+    <text x="54" y="642" fill="#f2f5f7">Duplicate-prevention label: ado-demo-1001</text>
+    <text x="54" y="696" fill="#79d99a" font-size="21" font-weight="700">Create this Jira ticket? (yes/no): y</text>
+    <text x="54" y="736" fill="#79d99a">Created Jira issue DEMO-123.</text>
+  </g>
+  <text x="54" y="864" fill="#728293" font-family="Consolas, 'Courier New', monospace" font-size="15" letter-spacing="1">SANITIZED EXAMPLE | NO REAL CREDENTIALS OR WORK ITEM DATA</text>
+</svg>

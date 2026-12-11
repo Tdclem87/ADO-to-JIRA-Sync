@@ -2,6 +2,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import time
 
 import requests
@@ -15,15 +16,18 @@ from config import (
     BASE_DIR,
     ensure_environment_variables,
     ensure_setup,
-    get_jira_issue_key,
+    get_error_input,
+    get_sync_target,
     get_required_environment_variable,
     print_error,
+    save_jira_issue_type_mapping,
     update_run_state,
 )
 from models import RUNTIME
 from network import call_with_retry
 from transforms import (
     comment_timestamp_sort_key,
+    ado_html_to_jira_adf_content,
     extract_ado_work_item_ids,
     format_ado_field_value,
     format_ado_field_name,
@@ -42,7 +46,7 @@ PREFLIGHT_TEXT_WARNING_CHARS = 30000
 
 def _confirm_sync(jira_issue_key):
     response = input(
-        f"Post the planned updates to Jira issue {jira_issue_key}? (y/n): "
+        f"Post the planned updates to Jira issue {jira_issue_key}? (yes/no): "
     ).strip().lower()
     return response in {"y", "yes"}
 
@@ -300,6 +304,491 @@ def _format_ado_retrieval_error(work_item, error):
     return f"ADO work item {work_item_id}: {original_message}"
 
 
+def _record_issue_creation_decision(
+    jira_issue_key, prefix, work_item_id, decision, **details
+):
+    RUNTIME.ledger.record_decision(
+        run_id=RUNTIME.run_id,
+        jira_issue_key=jira_issue_key or "CREATION_PENDING",
+        source_org=RUNTIME.config.ado_configs[prefix]["organization_url"],
+        work_item_id=work_item_id,
+        event_type="issue_creation",
+        source_id=work_item_id,
+        decision=decision,
+        details=details,
+    )
+
+
+def _confirm_jira_issue_creation():
+    response = input("Create this Jira ticket? (yes/no): ").strip().lower()
+    return response in {"y", "yes"}
+
+
+def _get_required_jira_field_errors(error):
+    response = getattr(error, "response", None)
+    if response is None:
+        return {}
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    if not isinstance(payload, dict) or not isinstance(payload.get("errors"), dict):
+        return {}
+    return {
+        field_id: message
+        for field_id, message in payload["errors"].items()
+        if isinstance(message, str) and re.search(r"\brequired\b", message, re.I)
+    }
+
+
+def _find_jira_field_metadata(field_id, field_metadata):
+    for field in field_metadata:
+        if not isinstance(field, dict):
+            continue
+        metadata_id = field.get("fieldId") or field.get("id") or field.get("key")
+        field_name = str(field.get("name") or "").casefold()
+        if metadata_id == field_id or field_name == field_id.casefold():
+            return field
+    return None
+
+
+def _jira_field_option_label(option):
+    if isinstance(option, dict):
+        for key in ("value", "name", "label", "key"):
+            if option.get(key) is not None:
+                return str(option[key])
+    return str(option)
+
+
+def _serialize_jira_field_value(field_metadata, selected_value):
+    schema = field_metadata.get("schema", {})
+    field_type = schema.get("type") if isinstance(schema, dict) else None
+    if isinstance(selected_value, dict):
+        if selected_value.get("id") is not None:
+            serialized = {"id": str(selected_value["id"])}
+        elif selected_value.get("value") is not None:
+            serialized = {"value": selected_value["value"]}
+        else:
+            serialized = selected_value
+    else:
+        serialized = selected_value
+        if field_type == "option":
+            serialized = {"value": selected_value}
+    if field_type == "array":
+        return [serialized]
+    return serialized
+
+
+def _prompt_for_required_jira_field(field_metadata, error_message):
+    field_name = field_metadata.get("name") or field_metadata.get("fieldId")
+    field_id = field_metadata.get("fieldId") or field_metadata.get("id")
+    field_prefix = f"{field_name}:"
+    has_field_prefix = error_message.casefold().startswith(field_prefix.casefold())
+    if has_field_prefix:
+        error_message = error_message[len(field_prefix):].strip()
+    print_error("\nJira requires an additional field to create this ticket.")
+    print_error(
+        error_message if has_field_prefix else f"{field_name}: {error_message}"
+    )
+    options = field_metadata.get("allowedValues")
+    if isinstance(options, list) and options:
+        print_error(f"Available options for {field_name}:")
+        for index, option in enumerate(options, start=1):
+            print_error(f"  {index}. {_jira_field_option_label(option)}")
+        while True:
+            selection = get_error_input(
+                f"Choose an option number or enter its name for {field_name}: "
+            ).strip()
+            if selection.isdigit() and 1 <= int(selection) <= len(options):
+                selected_value = options[int(selection) - 1]
+                break
+            selected_value = next(
+                (
+                    option
+                    for option in options
+                    if _jira_field_option_label(option).casefold()
+                    == selection.casefold()
+                ),
+                None,
+            )
+            if selected_value is not None:
+                break
+            print_error("Choose one of the listed options.")
+    else:
+        print_error(
+            f"Jira did not provide selectable options for {field_name}; "
+            "enter the required value."
+        )
+        selected_value = get_error_input(f"{field_name}: ").strip()
+        if not selected_value:
+            raise ValueError(f"A value is required for Jira field {field_name}.")
+        schema = field_metadata.get("schema", {})
+        field_type = schema.get("type") if isinstance(schema, dict) else None
+        if field_type == "option":
+            selected_value = {"value": selected_value}
+    return field_id, _serialize_jira_field_value(field_metadata, selected_value)
+
+
+def _create_jira_issue_with_required_fields(
+    project_key,
+    issue_type_id,
+    summary,
+    description,
+    label,
+    jira_api_token,
+):
+    additional_fields = {}
+    while True:
+        try:
+            return jira_client.create_jira_issue(
+                project_key=project_key,
+                issue_type_id=issue_type_id,
+                summary=summary,
+                description=description,
+                label=label,
+                jira_api_token=jira_api_token,
+                additional_fields=dict(additional_fields),
+            )
+        except requests.HTTPError as error:
+            required_errors = _get_required_jira_field_errors(error)
+            if not required_errors:
+                raise
+            metadata = jira_client.get_jira_issue_create_field_metadata(
+                project_key,
+                issue_type_id,
+                jira_api_token,
+            )
+            for field_id, error_message in required_errors.items():
+                if field_id in additional_fields:
+                    print_error(
+                        f"Jira still requires {field_id} after its value was provided."
+                    )
+                    raise RuntimeError(
+                        f"Jira rejected the selected value for required field {field_id}: "
+                        f"{error_message}"
+                    ) from error
+                field_metadata = _find_jira_field_metadata(field_id, metadata)
+                if field_metadata is None:
+                    print_error(
+                        f"Jira requires field {field_id}, but did not return "
+                        "its create options."
+                    )
+                    raise RuntimeError(
+                        f"Jira requires {field_id}, but its create-field metadata "
+                        "was unavailable."
+                    ) from error
+                field_metadata.setdefault("fieldId", field_id)
+                resolved_field_id, field_value = _prompt_for_required_jira_field(
+                    field_metadata,
+                    error_message,
+                )
+                additional_fields[resolved_field_id] = field_value
+
+
+def _get_ado_work_item(prefix, work_item_id):
+    prefix_config = RUNTIME.config.ado_configs[prefix]
+    pat_env_var = f"AZDO_{prefix.upper()}_PAT"
+    work_item = {
+        "work_item_id": int(work_item_id),
+        "prefix": prefix,
+        "organization_url": prefix_config["organization_url"],
+        "pat": get_required_environment_variable(pat_env_var),
+    }
+    try:
+        connection = Connection(
+            base_url=work_item["organization_url"],
+            creds=BasicAuthentication("", work_item["pat"]),
+        )
+        tracking_client = connection.clients.get_work_item_tracking_client()
+        return work_item, tracking_client, call_with_retry(
+            tracking_client.get_work_item, work_item["work_item_id"]
+        )
+    except Exception as error:
+        raise RuntimeError(_format_ado_retrieval_error(work_item, error)) from error
+
+
+def _resolve_jira_issue_type(prefix, ado_work_item_type, jira_api_token):
+    prefix_config = RUNTIME.config.ado_configs[prefix]
+    issue_types = jira_client.get_jira_project_issue_types(prefix, jira_api_token)
+    available_types = {
+        issue_type["name"].casefold(): issue_type
+        for issue_type in issue_types
+        if issue_type.get("name") and issue_type.get("id") and not issue_type.get("subtask")
+    }
+    if not available_types:
+        raise RuntimeError(f"No standard Jira issue types are available in {prefix}.")
+
+    mappings = prefix_config.get("jira_issue_type_mappings", {})
+    if not isinstance(mappings, dict):
+        raise RuntimeError(
+            f"jira_issue_type_mappings for {prefix} must be an object."
+        )
+    mapped_type = next(
+        (
+            value
+            for key, value in mappings.items()
+            if str(key).casefold() == ado_work_item_type.casefold()
+        ),
+        None,
+    )
+    if mapped_type:
+        selected = available_types.get(str(mapped_type).casefold())
+        if selected:
+            return selected
+        print(
+            f"The saved Jira issue type '{mapped_type}' is no longer available "
+            f"in project {prefix}; choose a replacement."
+        )
+
+    names = sorted(issue_type["name"] for issue_type in available_types.values())
+    print(
+        f"ADO work item type '{ado_work_item_type}' has no valid Jira mapping "
+        f"for {prefix}."
+    )
+    print("Available Jira issue types: " + ", ".join(names))
+    while True:
+        selected_name = input(
+            f"Map '{ado_work_item_type}' to which Jira issue type? "
+        ).strip()
+        selected = available_types.get(selected_name.casefold())
+        if selected:
+            save_jira_issue_type_mapping(
+                prefix,
+                ado_work_item_type,
+                selected["name"],
+            )
+            print(f"Saved mapping: {ado_work_item_type} -> {selected['name']}.")
+            return selected
+        print("Enter one of the available Jira issue-type names.")
+
+
+def _build_jira_issue_description(prefix, work_item_id, ado_fields):
+    source_url = (
+        RUNTIME.config.ado_configs[prefix]["organization_url"].rstrip("/")
+        + f"/_workitems/edit/{work_item_id}"
+    )
+    content = [
+        {
+            "type": "paragraph",
+            "content": [
+                {"type": "text", "text": f"ADO work item {work_item_id}: "},
+                {
+                    "type": "text",
+                    "text": source_url,
+                    "marks": [{"type": "link", "attrs": {"href": source_url}}],
+                },
+            ],
+        }
+    ]
+    preview_lines = [f"ADO work item {work_item_id}: {source_url}"]
+    configured_fields = RUNTIME.config.ado_configs[prefix].get(
+        "jira_description_fields", []
+    )
+    if not isinstance(configured_fields, list):
+        raise RuntimeError(f"jira_description_fields for {prefix} must be a list.")
+    description_fields = [
+        {
+            "field_reference_name": "System.Description",
+            "label": "Description",
+        },
+        {
+            "field_reference_name": "Microsoft.VSTS.Common.AcceptanceCriteria",
+            "label": "Acceptance Criteria",
+        },
+        *configured_fields,
+    ]
+    seen_fields = set()
+    for field_mapping in description_fields:
+        if not isinstance(field_mapping, dict):
+            raise RuntimeError(
+                f"Each jira_description_fields entry for {prefix} must be an object."
+            )
+        field_reference_name = field_mapping.get("field_reference_name")
+        label = field_mapping.get("label")
+        if not isinstance(field_reference_name, str) or not isinstance(label, str):
+            raise RuntimeError(
+                f"Each jira_description_fields entry for {prefix} needs "
+                "field_reference_name and label strings."
+            )
+        if field_reference_name in seen_fields:
+            continue
+        seen_fields.add(field_reference_name)
+        value = ado_fields.get(field_reference_name)
+        plain_value = remove_html_formatting(str(value)) if value else ""
+        if not plain_value:
+            continue
+        content.append(
+            {
+                "type": "paragraph",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": label,
+                        "marks": [{"type": "strong"}],
+                    }
+                ],
+            }
+        )
+        preview_lines.extend(["", label, plain_value])
+        content.extend(ado_html_to_jira_adf_content(value))
+    return {"type": "doc", "version": 1, "content": content}, "\n".join(preview_lines)
+
+
+def _create_or_reuse_jira_issue(prefix, work_item_id, jira_api_token):
+    prefix_config = RUNTIME.config.ado_configs[prefix]
+    source_org = prefix_config["organization_url"]
+    normalized_prefix = "".join(
+        character.lower() for character in prefix if character.isalnum()
+    )
+    label = f"ado-{normalized_prefix}-{work_item_id}"
+
+    ledger_mapping = RUNTIME.ledger.get_created_issue(
+        source_org, work_item_id, prefix
+    )
+    existing_issues = jira_client.find_jira_issues_by_label(
+        prefix, label, jira_api_token
+    )
+    if len(existing_issues) > 1:
+        raise RuntimeError(
+            f"Found multiple Jira issues with creation marker {label}: "
+            + ", ".join(existing_issues)
+        )
+    if existing_issues:
+        jira_issue_key = existing_issues[0]
+        if (
+            not ledger_mapping
+            or ledger_mapping["jira_issue_key"] != jira_issue_key
+        ):
+            RUNTIME.ledger.save_created_issue(
+                source_org, work_item_id, prefix, jira_issue_key, label
+            )
+        _record_issue_creation_decision(
+            jira_issue_key,
+            prefix,
+            work_item_id,
+            "reused",
+            marker=label,
+        )
+        print(f"Found existing Jira issue {jira_issue_key}; reusing it.")
+        return jira_issue_key, True
+    if ledger_mapping:
+        jira_issue_key = ledger_mapping["jira_issue_key"]
+        try:
+            jira_client.get_jira_issue_data(
+                jira_issue_key,
+                jira_api_token,
+                include_comments=False,
+            )
+        except requests.HTTPError as error:
+            if getattr(error.response, "status_code", None) != 404:
+                raise
+            RUNTIME.ledger.delete_created_issue(
+                source_org,
+                work_item_id,
+                prefix,
+                jira_issue_key,
+            )
+            LOGGER.info(
+                "Removed stale Jira issue mapping %s for ADO work item %s.",
+                jira_issue_key,
+                work_item_id,
+            )
+            print(
+                f"Previously linked Jira issue {jira_issue_key} no longer exists; "
+                "continuing with ticket creation."
+            )
+        else:
+            LOGGER.info(
+                "Reusing Jira issue %s recorded for ADO work item %s.",
+                jira_issue_key,
+                work_item_id,
+            )
+            _record_issue_creation_decision(
+                jira_issue_key,
+                prefix,
+                work_item_id,
+                "reused",
+                marker=label,
+                source="ledger",
+            )
+            return jira_issue_key, True
+
+    _, _, ado_work_item = _get_ado_work_item(prefix, work_item_id)
+    ado_fields = getattr(ado_work_item, "fields", {}) or {}
+    ado_work_item_type = ado_fields.get("System.WorkItemType")
+    title = ado_fields.get("System.Title")
+    if not isinstance(ado_work_item_type, str) or not ado_work_item_type.strip():
+        raise RuntimeError(f"ADO work item {work_item_id} has no work item type.")
+    if not isinstance(title, str) or not title.strip():
+        raise RuntimeError(f"ADO work item {work_item_id} has no title.")
+
+    issue_type = _resolve_jira_issue_type(
+        prefix,
+        ado_work_item_type.strip(),
+        jira_api_token,
+    )
+    summary = f"{ado_work_item_type.strip()} {work_item_id} - {title.strip()}"
+    description, description_preview = _build_jira_issue_description(
+        prefix,
+        work_item_id,
+        ado_fields,
+    )
+    print("\nJira ticket creation preview")
+    print(f"Azure DevOps organization prefix: {prefix}")
+    print(f"ADO work item: {work_item_id}")
+    print(f"Jira project: {prefix}")
+    print(f"Jira issue type: {issue_type['name']}")
+    print(f"Summary: {summary}")
+    print(f"Description:\n{description_preview}")
+    print(f"Duplicate-prevention label: {label}")
+    if not _confirm_jira_issue_creation():
+        update_run_state(
+            "cancelled",
+            reason="User declined Jira ticket creation.",
+            jira_issue_key=None,
+            work_item_ids=[str(work_item_id)],
+            source_orgs=[source_org],
+        )
+        _record_issue_creation_decision(
+            None,
+            prefix,
+            work_item_id,
+            "cancelled",
+            marker=label,
+            summary=summary,
+        )
+        print("Jira ticket creation cancelled; no ticket was created.")
+        return None, False
+
+    jira_issue_key = _create_jira_issue_with_required_fields(
+        project_key=prefix,
+        issue_type_id=issue_type["id"],
+        summary=summary,
+        description=description,
+        label=label,
+        jira_api_token=jira_api_token,
+    )
+    RUNTIME.ledger.save_created_issue(
+        source_org, work_item_id, prefix, jira_issue_key, label
+    )
+    _record_issue_creation_decision(
+        jira_issue_key,
+        prefix,
+        work_item_id,
+        "created",
+        marker=label,
+        issue_type=issue_type["name"],
+        summary=summary,
+    )
+    LOGGER.info(
+        "Created Jira issue %s for ADO work item %s.",
+        jira_issue_key,
+        work_item_id,
+    )
+    print(f"Created Jira issue {jira_issue_key}.")
+    return jira_issue_key, False
+
+
 def write_comments_csv(comments):
     output_path = BASE_DIR / "work_item_comments.csv"
     with output_path.open("w", newline="", encoding="utf-8-sig") as output_file:
@@ -321,24 +810,40 @@ def run_sync():
     LOGGER.info("Sync session started (version %s).", APP_VERSION)
     ensure_setup()
     ensure_environment_variables()
-    jira_issue_key = get_jira_issue_key()
-    update_run_state("running", jira_issue_key=jira_issue_key)
-    jira_issue_key_upper = jira_issue_key.upper()
-    jira_prefix = next(
-        (
-            prefix
-            for prefix in RUNTIME.config.ado_configs
-            if jira_issue_key_upper.startswith(prefix.upper() + "-")
-        ),
-        None,
-    )
-    if jira_prefix is None:
-        valid_prefixes = ", ".join(
-            sorted(prefix.upper() for prefix in RUNTIME.config.ado_configs.keys())
+    target = get_sync_target()
+    creating_issue = target["mode"] == "create"
+    if creating_issue:
+        jira_prefix = target["prefix"]
+        work_item_inputs = [target["work_item_id"]]
+        update_run_state(
+            "running",
+            jira_issue_key="CREATION_PENDING",
+            work_item_ids=work_item_inputs,
+            source_orgs=[
+                RUNTIME.config.ado_configs[jira_prefix]["organization_url"]
+            ],
         )
-        raise ValueError(
-            f"The Jira issue key must begin with one of: {valid_prefixes}."
+    else:
+        jira_issue_key = target["jira_issue_key"]
+        jira_issue_key_upper = jira_issue_key.upper()
+        jira_prefix = next(
+            (
+                prefix
+                for prefix in RUNTIME.config.ado_configs
+                if jira_issue_key_upper.startswith(prefix.upper() + "-")
+            ),
+            None,
         )
+        if jira_prefix is None:
+            valid_prefixes = ", ".join(
+                sorted(prefix.upper() for prefix in RUNTIME.config.ado_configs.keys())
+            )
+            raise ValueError(
+                f"The Jira issue key must begin with one of: {valid_prefixes}."
+            )
+        work_item_inputs = None
+        update_run_state("running", jira_issue_key=jira_issue_key)
+
     ensure_environment_variables()
     required_credentials = ["JIRA_API_TOKEN", f"AZDO_{jira_prefix.upper()}_PAT"]
     missing_credentials = [
@@ -350,7 +855,24 @@ def run_sync():
             + ", ".join(missing_credentials)
         )
     jira_api_token = get_required_environment_variable("JIRA_API_TOKEN")
-    LOGGER.info("Validated Jira issue key prefix.")
+    LOGGER.info("Validated Jira project prefix %s.", jira_prefix)
+
+    if creating_issue:
+        jira_issue_key, _ = _create_or_reuse_jira_issue(
+            jira_prefix,
+            target["work_item_id"],
+            jira_api_token,
+        )
+        if jira_issue_key is None:
+            return
+        update_run_state(
+            "running",
+            jira_issue_key=jira_issue_key,
+            work_item_ids=work_item_inputs,
+            source_orgs=[
+                RUNTIME.config.ado_configs[jira_prefix]["organization_url"]
+            ],
+        )
 
     try:
         jira_summary, jira_attachments, jira_comments = jira_client.get_jira_issue_data(
@@ -362,7 +884,8 @@ def run_sync():
     jira_comment_ids = {
         str(comment["id"]) for comment in jira_comments if comment.get("id")
     }
-    work_item_inputs = extract_ado_work_item_ids(jira_summary)
+    if not creating_issue:
+        work_item_inputs = extract_ado_work_item_ids(jira_summary)
     LOGGER.info(
         "Found ADO work item ID(s) in Jira summary '%s': %s",
         jira_summary,
@@ -885,6 +1408,11 @@ def run_sync():
     if not _confirm_sync(jira_issue_key):
         update_run_state("cancelled", reason="User declined Jira posting.")
         _record_decision(jira_issue_key, "preflight", "cancelled", details=preflight)
+        if creating_issue:
+            print(
+                f"Jira issue {jira_issue_key} was created and remains available. "
+                f"Enter {jira_issue_key} at the prompt to sync it later."
+            )
         LOGGER.info("Sync cancelled before Jira posting.")
         return
 

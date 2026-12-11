@@ -13,6 +13,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import config
+import jira_client
 import sync_service
 from network import call_with_retry
 from sync_ledger import SyncLedger
@@ -20,6 +21,731 @@ from transforms import get_attachment_filename, jira_comment_matching_text
 
 
 class ConfigurationSetupTests(unittest.TestCase):
+    def test_jira_required_field_options_are_printed_in_red(self):
+        terminal = io.StringIO()
+        terminal.isatty = lambda: True
+        field_metadata = {
+            "fieldId": "customfield_10546",
+            "name": "Celtic Change Type",
+            "schema": {"type": "option"},
+            "allowedValues": [
+                {"id": "7", "value": "Customer Change"},
+                {"id": "8", "value": "System Change"},
+            ],
+        }
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(config.sys, "stdout", terminal))
+            stack.enter_context(
+                patch.object(sync_service, "get_error_input", return_value="2")
+            )
+            field_id, field_value = sync_service._prompt_for_required_jira_field(
+                field_metadata,
+                "Celtic Change Type: Celtic Change Type is required.",
+            )
+
+        self.assertEqual(field_id, "customfield_10546")
+        self.assertEqual(field_value, {"id": "8"})
+        self.assertIn(config.ANSI_RED, terminal.getvalue())
+        self.assertIn("Celtic Change Type is required.", terminal.getvalue())
+        self.assertNotIn(
+            "Celtic Change Type: Celtic Change Type is required.",
+            terminal.getvalue(),
+        )
+        self.assertIn("Customer Change", terminal.getvalue())
+        self.assertIn("System Change", terminal.getvalue())
+
+    def test_jira_required_field_without_options_prompts_for_value(self):
+        field_metadata = {
+            "fieldId": "customfield_10001",
+            "name": "Change summary",
+            "schema": {"type": "string"},
+        }
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(sync_service, "get_error_input", return_value="Urgent fix")
+            )
+            with redirect_stdout(io.StringIO()):
+                field_id, field_value = sync_service._prompt_for_required_jira_field(
+                    field_metadata,
+                    "Change summary is required.",
+                )
+
+        self.assertEqual(field_id, "customfield_10001")
+        self.assertEqual(field_value, "Urgent fix")
+
+    def test_jira_required_field_error_prompts_then_retries_ticket_creation(self):
+        source_org = "https://dev.azure.com/mbsd"
+        runtime_config = Mock()
+        runtime_config.ado_configs = {
+            "MBSD": {"organization_url": source_org}
+        }
+        ledger = Mock()
+        ledger.get_created_issue.return_value = None
+        ado_work_item = Mock()
+        ado_work_item.fields = {
+            "System.WorkItemType": "PBI",
+            "System.Title": "MPI Registration",
+        }
+        response = Mock()
+        response.json.return_value = {
+            "errors": {
+                "customfield_10546": "Celtic Change Type is required."
+            }
+        }
+        required_field_error = requests.HTTPError(
+            "400 Client Error: Bad Request",
+            response=response,
+        )
+        field_metadata = [
+            {
+                "fieldId": "customfield_10546",
+                "name": "Celtic Change Type",
+                "schema": {"type": "option"},
+                "allowedValues": [
+                    {"id": "7", "value": "Customer Change"},
+                    {"id": "8", "value": "System Change"},
+                ],
+            }
+        ]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
+            stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "find_jira_issues_by_label",
+                    return_value=[],
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sync_service,
+                    "_get_ado_work_item",
+                    return_value=(
+                        {"work_item_id": 510626},
+                        None,
+                        ado_work_item,
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sync_service,
+                    "_resolve_jira_issue_type",
+                    return_value={"id": "10002", "name": "Change"},
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "get_jira_issue_create_field_metadata",
+                    return_value=field_metadata,
+                )
+            )
+            create_issue = stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "create_jira_issue",
+                    side_effect=[required_field_error, "MBSD-123"],
+                )
+            )
+            stack.enter_context(
+                patch.object(sync_service, "_confirm_jira_issue_creation", return_value=True)
+            )
+            stack.enter_context(
+                patch.object(sync_service, "get_error_input", return_value="2")
+            )
+            with redirect_stdout(io.StringIO()):
+                issue_key, reused = sync_service._create_or_reuse_jira_issue(
+                    "MBSD",
+                    "510626",
+                    "jira-token",
+                )
+
+        self.assertEqual(issue_key, "MBSD-123")
+        self.assertFalse(reused)
+        calls = create_issue.call_args_list
+        self.assertEqual(calls[0].kwargs["additional_fields"], {})
+        self.assertEqual(
+            calls[1].kwargs["additional_fields"],
+            {"customfield_10546": {"id": "8"}},
+        )
+
+    def test_jira_ticket_creation_confirmation_uses_yes_no_and_accepts_y_n(self):
+        with patch(
+            "builtins.input",
+            side_effect=["y", "yes", "n", "no", ""],
+        ) as prompt:
+            responses = [
+                sync_service._confirm_jira_issue_creation()
+                for _ in range(5)
+            ]
+
+        self.assertEqual(responses, [True, True, False, False, False])
+        self.assertEqual(
+            prompt.call_args_list[0].args[0],
+            "Create this Jira ticket? (yes/no): ",
+        )
+
+    def test_existing_jira_issue_key_remains_a_sync_target(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = {
+            "MBSD": {"organization_url": "https://dev.azure.com/mbsd"}
+        }
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(config.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(config, "load_run_state"))
+            read_input = stack.enter_context(
+                patch.object(
+                    config,
+                    "read_console_input_or_function_key",
+                    return_value="MBSD-123",
+                )
+            )
+
+            target = config.get_sync_target()
+
+        self.assertEqual(
+            target,
+            {"mode": "sync", "jira_issue_key": "MBSD-123"},
+        )
+        prompt = read_input.call_args.args[0]
+        self.assertNotIn("up arrow", prompt.casefold())
+
+    def test_create_target_selects_configured_ado_prefix_and_item(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = {
+            "MBSD": {"organization_url": "https://dev.azure.com/mbsd"},
+            "ONSD": {"organization_url": "https://dev.azure.com/onsd"},
+        }
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(config.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(config, "load_run_state"))
+            stack.enter_context(
+                patch.object(config, "read_console_input_or_function_key", return_value="C")
+            )
+            get_input = stack.enter_context(
+                patch.object(
+                    config,
+                    "get_required_input",
+                    side_effect=["onsd", "123", "510626"],
+                )
+            )
+
+            with redirect_stdout(io.StringIO()):
+                target = config.get_sync_target()
+
+        self.assertEqual(
+            target,
+            {"mode": "create", "prefix": "ONSD", "work_item_id": "510626"},
+        )
+        self.assertEqual(get_input.call_count, 3)
+
+    def test_save_jira_issue_type_mapping_updates_config_and_runtime(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config_path = Path(temporary_directory) / "config.json"
+            config_path.write_text(
+                json.dumps(
+                    {
+                        "ado_configs": {
+                            "MBSD": {
+                                "organization_url": "https://dev.azure.com/mbsd"
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            runtime_config = Mock()
+            runtime_config.ado_configs = {
+                "MBSD": {"organization_url": "https://dev.azure.com/mbsd"}
+            }
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(config, "CONFIG_PATH", config_path))
+                stack.enter_context(
+                    patch.object(config.RUNTIME, "config", runtime_config)
+                )
+
+                config.save_jira_issue_type_mapping(
+                    "mbsd", "Product Backlog Item", "Change"
+                )
+
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(
+            saved["ado_configs"]["MBSD"]["jira_issue_type_mappings"],
+            {"Product Backlog Item": "Change"},
+        )
+        self.assertEqual(
+            runtime_config.ado_configs["MBSD"]["jira_issue_type_mappings"],
+            {"Product Backlog Item": "Change"},
+        )
+
+    def test_unmapped_ado_type_prompts_and_saves_jira_type(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = {"MBSD": {"organization_url": "https://ado.example"}}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "get_jira_project_issue_types",
+                    return_value=[
+                        {"id": "10001", "name": "Story", "subtask": False},
+                        {"id": "10002", "name": "Change", "subtask": False},
+                    ],
+                )
+            )
+            save_mapping = stack.enter_context(
+                patch.object(sync_service, "save_jira_issue_type_mapping")
+            )
+            stack.enter_context(patch("builtins.input", return_value="change"))
+            with redirect_stdout(io.StringIO()):
+                issue_type = sync_service._resolve_jira_issue_type(
+                    "MBSD",
+                    "Product Backlog Item",
+                    "jira-token",
+                )
+
+        self.assertEqual(issue_type["id"], "10002")
+        save_mapping.assert_called_once_with(
+            "MBSD", "Product Backlog Item", "Change"
+        )
+
+    def test_new_jira_issue_description_includes_acceptance_criteria(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = {
+            "MBSD": {
+                "organization_url": "https://dev.azure.com/mbsd",
+                "jira_description_fields": [
+                    {
+                        "field_reference_name": "Custom.ReleaseImpact",
+                        "label": "Release Impact",
+                    }
+                ],
+            }
+        }
+        with patch.object(sync_service.RUNTIME, "config", runtime_config):
+            description, preview = sync_service._build_jira_issue_description(
+                "MBSD",
+                510626,
+                {
+                    "System.Description": (
+                        "<p><strong>Scope:</strong> "
+                        '<a href="https://docs.example">details</a></p>'
+                        "<p>*Please see attachment for further details*</p>"
+                        "<ul><li>Finance Reports<ul>"
+                        "<li>Remove USD-related columns</li>"
+                        "</ul></li></ul>"
+                    ),
+                    "Microsoft.VSTS.Common.AcceptanceCriteria": (
+                        "<p><strong>Deposit Financial Summary</strong></p>"
+                        "<ul><li><strong>Given</strong> a user accesses the report"
+                        "<ul><li>Deposit Amount (USD)</li></ul></li></ul>"
+                    ),
+                    "Custom.ReleaseImpact": "<p>High</p>",
+                },
+            )
+
+        self.assertEqual(description["type"], "doc")
+        self.assertIn("https://dev.azure.com/mbsd/_workitems/edit/510626", preview)
+        self.assertIn("Acceptance Criteria", preview)
+        self.assertIn("Deposit Amount (USD)", preview)
+        self.assertIn("Release Impact", preview)
+        self.assertIn("High", preview)
+        paragraphs = [
+            block
+            for block in description["content"]
+            if block["type"] == "paragraph"
+        ]
+        self.assertIn(
+            {"type": "strong"},
+            paragraphs[2]["content"][0]["marks"],
+        )
+        self.assertTrue(
+            any(
+                mark.get("type") == "link"
+                for node in paragraphs[2]["content"]
+                for mark in node.get("marks", [])
+            )
+        )
+        self.assertIn(
+            {"type": "em"},
+            paragraphs[3]["content"][0]["marks"],
+        )
+        lists = [
+            block
+            for block in description["content"]
+            if block["type"] == "bulletList"
+        ]
+        self.assertEqual(len(lists), 2)
+        self.assertEqual(lists[0]["content"][0]["content"][1]["type"], "bulletList")
+        acceptance_criteria_heading = next(
+            block
+            for block in paragraphs
+            if block["content"][0].get("text") == "Deposit Financial Summary"
+        )
+        self.assertEqual(
+            acceptance_criteria_heading["content"][0]["marks"],
+            [{"type": "strong"}],
+        )
+
+    def test_creation_reuses_jira_issue_found_by_duplicate_marker(self):
+        source_org = "https://dev.azure.com/mbsd"
+        runtime_config = Mock()
+        runtime_config.ado_configs = {
+            "MBSD": {"organization_url": source_org}
+        }
+        ledger = Mock()
+        ledger.get_created_issue.return_value = None
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
+            stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "find_jira_issues_by_label",
+                    return_value=["MBSD-123"],
+                )
+            )
+            create_issue = stack.enter_context(
+                patch.object(sync_service.jira_client, "create_jira_issue")
+            )
+            with redirect_stdout(io.StringIO()):
+                issue_key, reused = sync_service._create_or_reuse_jira_issue(
+                    "MBSD",
+                    "510626",
+                    "jira-token",
+                )
+
+        self.assertEqual(issue_key, "MBSD-123")
+        self.assertTrue(reused)
+        ledger.save_created_issue.assert_called_once_with(
+            source_org,
+            "510626",
+            "MBSD",
+            "MBSD-123",
+            "ado-mbsd-510626",
+        )
+        create_issue.assert_not_called()
+
+    def test_creation_checks_jira_marker_before_reusing_ledger_mapping(self):
+        source_org = "https://dev.azure.com/mbsd"
+        runtime_config = Mock()
+        runtime_config.ado_configs = {
+            "MBSD": {"organization_url": source_org}
+        }
+        ledger = Mock()
+        ledger.get_created_issue.return_value = {
+            "jira_issue_key": "MBSD-123",
+            "marker": "ado-mbsd-510626",
+        }
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
+            find_issues = stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "find_jira_issues_by_label",
+                    return_value=[],
+                )
+            )
+            get_issue_data = stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "get_jira_issue_data",
+                    return_value=("Existing summary", [], []),
+                )
+            )
+            create_issue = stack.enter_context(
+                patch.object(sync_service.jira_client, "create_jira_issue")
+            )
+            with redirect_stdout(io.StringIO()):
+                issue_key, reused = sync_service._create_or_reuse_jira_issue(
+                    "MBSD",
+                    "510626",
+                    "jira-token",
+                )
+
+        self.assertEqual(issue_key, "MBSD-123")
+        self.assertTrue(reused)
+        find_issues.assert_called_once_with(
+            "MBSD",
+            "ado-mbsd-510626",
+            "jira-token",
+        )
+        get_issue_data.assert_called_once_with(
+            "MBSD-123",
+            "jira-token",
+            include_comments=False,
+        )
+        create_issue.assert_not_called()
+
+    def test_deleted_jira_issue_mapping_is_removed_before_recreation(self):
+        source_org = "https://dev.azure.com/mbsd"
+        runtime_config = Mock()
+        runtime_config.ado_configs = {
+            "MBSD": {"organization_url": source_org}
+        }
+        ledger = Mock()
+        ledger.get_created_issue.return_value = {
+            "jira_issue_key": "MBSD-164",
+            "marker": "ado-mbsd-510628",
+        }
+        ado_work_item = Mock()
+        ado_work_item.fields = {
+            "System.WorkItemType": "PBI",
+            "System.Title": "MPI Registration",
+        }
+        response = requests.Response()
+        response.status_code = 404
+        missing_issue_error = requests.HTTPError(
+            "404 Client Error: Not Found",
+            response=response,
+        )
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
+            stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "find_jira_issues_by_label",
+                    return_value=[],
+                )
+            )
+            get_issue_data = stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "get_jira_issue_data",
+                    side_effect=missing_issue_error,
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sync_service,
+                    "_get_ado_work_item",
+                    return_value=(
+                        {"work_item_id": 510628},
+                        None,
+                        ado_work_item,
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sync_service,
+                    "_resolve_jira_issue_type",
+                    return_value={"id": "10002", "name": "Change"},
+                )
+            )
+            stack.enter_context(
+                patch.object(sync_service, "_confirm_jira_issue_creation", return_value=True)
+            )
+            create_issue = stack.enter_context(
+                patch.object(
+                    sync_service,
+                    "_create_jira_issue_with_required_fields",
+                    return_value="MBSD-165",
+                )
+            )
+            with redirect_stdout(io.StringIO()):
+                issue_key, reused = sync_service._create_or_reuse_jira_issue(
+                    "MBSD",
+                    "510628",
+                    "jira-token",
+                )
+
+        self.assertEqual(issue_key, "MBSD-165")
+        self.assertFalse(reused)
+        get_issue_data.assert_called_once_with(
+            "MBSD-164",
+            "jira-token",
+            include_comments=False,
+        )
+        ledger.delete_created_issue.assert_called_once_with(
+            source_org,
+            "510628",
+            "MBSD",
+            "MBSD-164",
+        )
+        create_issue.assert_called_once()
+
+    def test_declined_ticket_creation_does_not_call_jira_create(self):
+        source_org = "https://dev.azure.com/mbsd"
+        runtime_config = Mock()
+        runtime_config.ado_configs = {
+            "MBSD": {"organization_url": source_org}
+        }
+        ledger = Mock()
+        ledger.get_created_issue.return_value = None
+        ado_work_item = Mock()
+        ado_work_item.fields = {
+            "System.WorkItemType": "PBI",
+            "System.Title": "MPI Registration",
+        }
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
+            stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "find_jira_issues_by_label",
+                    return_value=[],
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sync_service,
+                    "_get_ado_work_item",
+                    return_value=(
+                        {"work_item_id": 510626},
+                        None,
+                        ado_work_item,
+                    ),
+                )
+            )
+            stack.enter_context(
+                patch.object(
+                    sync_service.jira_client,
+                    "get_jira_project_issue_types",
+                    return_value=[{"id": "10002", "name": "Change"}],
+                )
+            )
+            stack.enter_context(
+                patch.object(sync_service, "save_jira_issue_type_mapping")
+            )
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(
+                patch("builtins.input", side_effect=["Change", "no"])
+            )
+            create_issue = stack.enter_context(
+                patch.object(sync_service.jira_client, "create_jira_issue")
+            )
+            with redirect_stdout(io.StringIO()):
+                result = sync_service._create_or_reuse_jira_issue(
+                    "MBSD",
+                    "510626",
+                    "jira-token",
+                )
+
+        self.assertEqual(result, (None, False))
+        create_issue.assert_not_called()
+
+    def test_jira_issue_creation_posts_project_type_summary_description_and_label(self):
+        response = Mock()
+        response.json.return_value = {"key": "MBSD-123"}
+        with ExitStack() as stack:
+            runtime_config = stack.enter_context(patch.object(jira_client.RUNTIME, "config"))
+            runtime_config.jira_base_url = "https://jira.example"
+            runtime_config.jira_email = "user@example.com"
+            session = stack.enter_context(patch.object(jira_client.RUNTIME, "session"))
+            session.post.return_value = response
+
+            issue_key = jira_client.create_jira_issue(
+                "MBSD",
+                "10002",
+                "PBI 510626 - MPI Registration",
+                {"type": "doc", "version": 1, "content": []},
+                "ado-mbsd-510626",
+                "jira-token",
+                additional_fields={"customfield_10546": {"id": "8"}},
+            )
+
+        self.assertEqual(issue_key, "MBSD-123")
+        payload = session.post.call_args.kwargs["json"]["fields"]
+        self.assertEqual(payload["project"], {"key": "MBSD"})
+        self.assertEqual(payload["issuetype"], {"id": "10002"})
+        self.assertEqual(payload["summary"], "PBI 510626 - MPI Registration")
+        self.assertEqual(payload["labels"], ["ado-mbsd-510626"])
+        self.assertEqual(payload["description"]["type"], "doc")
+        self.assertEqual(payload["customfield_10546"], {"id": "8"})
+
+    def test_jira_project_issue_type_lookup_and_marker_search_use_jira_api(self):
+        project_response = Mock()
+        project_response.json.return_value = {"id": "10000"}
+        issue_types_response = Mock()
+        issue_types_response.json.return_value = [
+            {"id": "10002", "name": "Change", "subtask": False}
+        ]
+        search_response = Mock()
+        search_response.json.return_value = {
+            "issues": [{"key": "MBSD-123"}]
+        }
+        metadata_response = Mock()
+        metadata_response.json.return_value = {
+            "startAt": 0,
+            "maxResults": 100,
+            "total": 2,
+            "fields": [
+                {
+                    "fieldId": "customfield_10546",
+                    "name": "Celtic Change Type",
+                    "allowedValues": [{"id": "8", "value": "System Change"}],
+                }
+            ],
+        }
+        metadata_last_response = Mock()
+        metadata_last_response.json.return_value = {
+            "startAt": 1,
+            "maxResults": 100,
+            "total": 2,
+            "fields": [{"fieldId": "summary", "name": "Summary"}],
+        }
+        with ExitStack() as stack:
+            runtime_config = stack.enter_context(patch.object(jira_client.RUNTIME, "config"))
+            runtime_config.jira_base_url = "https://jira.example"
+            runtime_config.jira_email = "user@example.com"
+            session = stack.enter_context(patch.object(jira_client.RUNTIME, "session"))
+            session.get.side_effect = [
+                project_response,
+                issue_types_response,
+                search_response,
+                metadata_response,
+                metadata_last_response,
+            ]
+
+            issue_types = jira_client.get_jira_project_issue_types(
+                "MBSD",
+                "jira-token",
+            )
+            matching_issues = jira_client.find_jira_issues_by_label(
+                "MBSD",
+                "ado-mbsd-510626",
+                "jira-token",
+            )
+            field_metadata = jira_client.get_jira_issue_create_field_metadata(
+                "MBSD",
+                "10002",
+                "jira-token",
+            )
+
+        self.assertEqual(issue_types[0]["name"], "Change")
+        self.assertEqual(matching_issues, ["MBSD-123"])
+        self.assertEqual(
+            [field["fieldId"] for field in field_metadata],
+            ["customfield_10546", "summary"],
+        )
+        self.assertEqual(
+            session.get.call_args_list[1].kwargs["params"],
+            {"projectId": "10000"},
+        )
+        self.assertEqual(
+            session.get.call_args_list[2].kwargs["params"]["jql"],
+            'project = "MBSD" AND labels = "ado-mbsd-510626"',
+        )
+        self.assertEqual(
+            session.get.call_args_list[3].args[0],
+            "https://jira.example/rest/api/3/issue/createmeta/MBSD/issuetypes/10002",
+        )
+        self.assertEqual(
+            session.get.call_args_list[3].kwargs["params"],
+            {"startAt": 0, "maxResults": 100},
+        )
+        self.assertEqual(
+            session.get.call_args_list[4].kwargs["params"],
+            {"startAt": 1, "maxResults": 100},
+        )
+
     def test_up_arrow_restores_previous_jira_issue_key_on_windows(self):
         fake_msvcrt = Mock()
         fake_msvcrt.getwch.side_effect = ["\xe0", "H", "\r"]
@@ -47,6 +773,47 @@ class ConfigurationSetupTests(unittest.TestCase):
         self.assertEqual(
             terminal.getvalue(),
             f"{config.ANSI_RED}Access Denied{config.ANSI_RESET}\n",
+        )
+
+    def test_error_input_prompt_uses_red_ansi_in_interactive_console(self):
+        terminal = io.StringIO()
+        terminal.isatty = lambda: True
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(config.sys, "stdout", terminal))
+            stack.enter_context(
+                patch("builtins.input", side_effect=lambda prompt: prompt)
+            )
+            prompt = config.get_error_input("Celtic Change Type: ")
+
+        self.assertIn(config.ANSI_RED, prompt)
+
+    def test_environment_variable_prompt_uses_yes_no_and_accepts_y_n(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = {}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(config.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(config.RUNTIME.logger, "warning"))
+            stack.enter_context(
+                patch.dict(config.os.environ, {"JIRA_API_TOKEN": ""})
+            )
+            prompt = stack.enter_context(
+                patch("builtins.input", side_effect=["Y", "", "n", ""])
+            )
+            open_editor = stack.enter_context(
+                patch.object(config, "launch_windows_environment_variables")
+            )
+            with redirect_stdout(io.StringIO()):
+                config.ensure_environment_variables()
+                config.ensure_environment_variables()
+
+        open_editor.assert_called_once_with()
+        self.assertEqual(
+            prompt.call_args_list[0].args[0],
+            "Open Windows Environment Variables now to add them? (yes/no): ",
+        )
+        self.assertEqual(
+            prompt.call_args_list[2].args[0],
+            "Open Windows Environment Variables now to add them? (yes/no): ",
         )
 
     def test_print_error_is_plain_when_output_is_not_interactive(self):
@@ -128,6 +895,61 @@ class ConfigurationSetupTests(unittest.TestCase):
 
 
 class SyncLedgerTests(unittest.TestCase):
+    def test_created_issue_mapping_is_persisted_by_source_identity(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            ledger = SyncLedger(
+                Path(temporary_directory) / "sync.sqlite3",
+                Path(temporary_directory) / "audit",
+            )
+            ledger.save_created_issue(
+                "https://dev.azure.com/mbsd",
+                510626,
+                "MBSD",
+                "MBSD-123",
+                "ado-mbsd-510626",
+            )
+
+            mapping = ledger.get_created_issue(
+                "https://dev.azure.com/mbsd",
+                "510626",
+                "MBSD",
+            )
+            ledger.close()
+
+        self.assertEqual(
+            mapping,
+            {"jira_issue_key": "MBSD-123", "marker": "ado-mbsd-510626"},
+        )
+
+    def test_deleted_created_issue_mapping_is_removed_by_issue_key(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            ledger = SyncLedger(
+                Path(temporary_directory) / "sync.sqlite3",
+                Path(temporary_directory) / "audit",
+            )
+            ledger.save_created_issue(
+                "https://dev.azure.com/mbsd",
+                510626,
+                "MBSD",
+                "MBSD-123",
+                "ado-mbsd-510626",
+            )
+
+            ledger.delete_created_issue(
+                "https://dev.azure.com/mbsd",
+                510626,
+                "MBSD",
+                "MBSD-123",
+            )
+            mapping = ledger.get_created_issue(
+                "https://dev.azure.com/mbsd",
+                "510626",
+                "MBSD",
+            )
+            ledger.close()
+
+        self.assertIsNone(mapping)
+
     def test_attachment_filename_prefers_ado_download_filename(self):
         filename = get_attachment_filename(
             {
@@ -551,16 +1373,20 @@ class SyncLedgerTests(unittest.TestCase):
             )
             ledger.close()
 
-    def test_sync_confirmation_accepts_case_insensitive_y_or_n(self):
-        with patch("builtins.input", side_effect=["Y", "n", "YeS", "N"]) as prompt:
+    def test_sync_confirmation_uses_yes_no_and_accepts_y_n(self):
+        with patch(
+            "builtins.input",
+            side_effect=["Y", "n", "YeS", "N", "no"],
+        ) as prompt:
             self.assertTrue(sync_service._confirm_sync("PROJ-7"))
             self.assertFalse(sync_service._confirm_sync("PROJ-7"))
             self.assertTrue(sync_service._confirm_sync("PROJ-7"))
+            self.assertFalse(sync_service._confirm_sync("PROJ-7"))
             self.assertFalse(sync_service._confirm_sync("PROJ-7"))
 
         self.assertEqual(
             prompt.call_args_list[0].args[0],
-            "Post the planned updates to Jira issue PROJ-7? (y/n): ",
+            "Post the planned updates to Jira issue PROJ-7? (yes/no): ",
         )
 
     def test_previously_synced_comment_is_reimported_when_missing_from_jira(self):

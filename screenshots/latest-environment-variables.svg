@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1180" viewBox="0 0 1600 1180" role="img" aria-labelledby="title desc">
-  <title id="title">Environment-variable guidance, version 1.1.0</title>
+  <title id="title">Environment-variable guidance, version 1.2.0</title>
   <desc id="desc">Sanitized application guidance listing missing Jira and Azure DevOps tokens, setup steps, and the Windows environment editor prompt.</desc>
   <rect width="1600" height="1180" fill="#111820"/>
   <rect x="22" y="22" width="1556" height="1136" rx="8" fill="#171f29" stroke="#354252" stroke-width="2"/>
@@ -9,7 +9,7 @@
   <circle cx="104" cy="50" r="7" fill="#60c689"/>
   <text x="800" y="57" text-anchor="middle" fill="#aab7c5" font-family="Consolas, 'Courier New', monospace" font-size="18">Azure DevOps to Jira Sync</text>
   <g font-family="Consolas, 'Courier New', monospace" font-size="17" xml:space="preserve">
-    <text x="54" y="118" fill="#79d99a" font-size="21" font-weight="700">PS C:\ADO-to-Jira&gt; Environment-variable guidance - Version 1.1.0</text>
+    <text x="54" y="118" fill="#79d99a" font-size="21" font-weight="700">PS C:\ADO-to-Jira&gt; Environment-variable guidance - Version 1.2.0</text>
     <text x="54" y="164" fill="#f2f5f7" font-size="18">Missing environment variables:</text>
     <text x="54" y="192" fill="#f2f5f7">- JIRA_API_TOKEN (Jira API token)</text>
     <text x="54" y="220" fill="#f2f5f7">- AZDO_DEMO_PAT (DEMO Azure DevOps PAT)</text>
@@ -37,7 +37,7 @@
     <text x="54" y="826" fill="#f2f5f7">7. Select OK on each window to save the changes.</text>
     <text x="54" y="852" fill="#f2f5f7">8. Close and reopen PowerShell, Command Prompt, or VS Code.</text>
     <text x="54" y="888" fill="#aab7c5">Never put token values in config.json or Git.</text>
-    <text x="54" y="932" fill="#79d99a">Open Windows Environment Variables now to add them? (y/n): y</text>
+    <text x="54" y="932" fill="#79d99a">Open Windows Environment Variables now to add them? (yes/no): y</text>
     <text x="54" y="970" fill="#f2f5f7">Opened the Windows Environment Variables window.</text>
     <text x="54" y="1008" fill="#f2f5f7">After you add the missing values, press Enter to continue...</text>
   </g>

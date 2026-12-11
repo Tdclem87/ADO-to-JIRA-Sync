@@ -40,6 +40,17 @@ def print_error(message, stream=None):
         print(message, file=stream)
 
 
+def get_error_input(prompt):
+    stream = sys.stdout
+    if (
+        os.environ.get("NO_COLOR") is None
+        and hasattr(stream, "isatty")
+        and stream.isatty()
+    ):
+        prompt = f"{ANSI_RED}{prompt}{ANSI_RESET}"
+    return input(prompt)
+
+
 class ColoredConsoleFormatter(logging.Formatter):
     def __init__(self, fmt=None, stream=None):
         super().__init__(fmt)
@@ -209,6 +220,34 @@ def load_configuration():
     )
 
 
+def save_jira_issue_type_mapping(prefix, ado_work_item_type, jira_issue_type):
+    try:
+        configuration = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        ado_configs = configuration["ado_configs"]
+        configured_prefix = next(
+            key for key in ado_configs if key.casefold() == prefix.casefold()
+        )
+    except (OSError, json.JSONDecodeError, KeyError, StopIteration) as error:
+        raise RuntimeError(
+            f"Could not save the Jira issue-type mapping for {prefix}."
+        ) from error
+
+    prefix_config = ado_configs[configured_prefix]
+    mappings = prefix_config.setdefault("jira_issue_type_mappings", {})
+    if not isinstance(mappings, dict):
+        raise RuntimeError(
+            f"jira_issue_type_mappings for {configured_prefix} must be an object."
+        )
+    mappings[ado_work_item_type] = jira_issue_type
+    temporary_path = CONFIG_PATH.with_suffix(".tmp")
+    temporary_path.write_text(
+        json.dumps(configuration, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(CONFIG_PATH)
+    RUNTIME.config.ado_configs[configured_prefix]["jira_issue_type_mappings"] = mappings
+
+
 def view_readme():
     readme_path = BASE_DIR.parent / "README.md"
     if not readme_path.exists():
@@ -322,17 +361,23 @@ def add_organization_configuration():
         print("Restart the launcher after setting the PAT so it can read the new variable.")
 
 
-def get_jira_issue_key():
+def get_sync_target():
     load_run_state()
     while True:
         valid_prefixes = " / ".join(
             sorted(prefix.upper() for prefix in RUNTIME.config.ado_configs.keys())
         )
         previous_value = RUNTIME.run_state.get("jira_issue_key")
+        previous_issue_key = (
+            previous_value
+            if isinstance(previous_value, str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9]*-\d+", previous_value)
+            else None
+        )
         value = read_console_input_or_function_key(
             f"Jira issue key ({valid_prefixes}; F1 README; F2 add organization; "
-            f"F3 changelog; up arrow retry): ",
-            previous_value=previous_value if isinstance(previous_value, str) else None,
+            f"F3 changelog; C create ticket): ",
+            previous_value=previous_issue_key,
         )
         if value.upper() == "F1":
             view_readme()
@@ -345,10 +390,37 @@ def get_jira_issue_key():
             continue
         if value.upper() == "F4":
             continue
+        if value.upper() == "C":
+            while True:
+                prefix = get_required_input(
+                    f"Azure DevOps prefix ({valid_prefixes}): "
+                ).upper()
+                configured_prefix = next(
+                    (
+                        item
+                        for item in RUNTIME.config.ado_configs
+                        if item.upper() == prefix
+                    ),
+                    None,
+                )
+                if configured_prefix:
+                    break
+                print(f"Choose one of the configured prefixes: {valid_prefixes}.")
+
+            while True:
+                work_item_id = get_required_input("ADO work item ID: ")
+                if re.fullmatch(r"\d{4,}", work_item_id):
+                    break
+                print("Enter a numeric ADO work item ID with at least four digits.")
+            return {
+                "mode": "create",
+                "prefix": configured_prefix,
+                "work_item_id": work_item_id,
+            }
         if not value:
             print("A Jira issue key is required.")
             continue
-        return value
+        return {"mode": "sync", "jira_issue_key": value}
 
 
 def launch_windows_environment_variables():
@@ -463,7 +535,7 @@ def ensure_environment_variables():
     print("8. Close and reopen PowerShell, Command Prompt, or VS Code.")
 
     response = input(
-        "Open Windows Environment Variables now to add them? (y/n): "
+        "Open Windows Environment Variables now to add them? (yes/no): "
     ).strip().lower()
     if response in {"y", "yes"}:
         launch_windows_environment_variables()

@@ -7,7 +7,7 @@ from typing import Any, Optional
 
 @dataclass(frozen=True)
 class AppConfig:
-    ado_configs: dict[str, dict[str, str]]
+    ado_configs: dict[str, dict[str, Any]]
     jira_base_url: str
     jira_email: str
     max_attachment_bytes: int

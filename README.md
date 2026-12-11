@@ -119,7 +119,7 @@ After creating or loading `config.json`, the script checks whether the required 
 7. Select **OK** on each window to save the changes.
 8. Close and reopen PowerShell, Command Prompt, or VS Code.
 
-The script then asks whether it should open the Windows Environment Variables editor automatically. Answer `Y` or `yes` to open it, or `N` to open it yourself.
+The script then asks whether it should open the Windows Environment Variables editor automatically. Answer `yes` or `no`; `y` and `n` are also accepted.
 
 ### Create a Jira API token
 
@@ -231,13 +231,40 @@ You can also start it from PowerShell or Command Prompt:
 
 The launcher does not contain credentials. Tokens continue to come from Windows environment variables.
 
-After you enter a Jira issue key, the script automatically loads and displays the Jira title/summary and selected ADO work item ID. It extracts the first standalone number with at least four digits; for example, `196236 - IRP-PRIO-INC000037757282 - Error message` and `BUG 522880 - MPI Registration` produce ADO IDs `196236` and `522880`, while the embedded incident number is ignored. If no four-or-more-digit number is found, the run stops instead of asking for a replacement ID. Detailed retrieval logs and the safety preflight are always shown. The preflight identifies the target Jira issue and source organizations, lists the comments, status changes, field values, and attachment URLs/dispositions planned for posting, and warns about oversized, unknown-size, and very large text values. Large comments and field values are sent in full rather than silently truncated; Jira rejection is reported as a failed item. The script then asks whether to post the planned updates to Jira; answer `y`/`yes` to continue or `n`/anything else to cancel without Jira changes.
+### Create a Jira ticket from an ADO work item
+
+At the Jira issue-key prompt, enter `C`, select the configured prefix for the Azure DevOps organization, and enter one ADO work-item ID. The prefix also selects the Jira project. The tool checks its local ledger and Jira for an existing ticket marker before creating anything. If a ticket recorded in the local ledger has since been deleted from Jira, the stale mapping is removed so the same ADO work item can be used to create a replacement.
+
+The generated Jira Summary uses the ADO work-item type, ID, and title, for example `PBI 510626 - MPI Registration - IRP Reporting regarding USD-related fields`. The Description includes a link to the ADO work item, its Description, and Acceptance Criteria when that standard ADO field is populated. ADO description formatting such as headings, emphasis, links, and nested or ordered lists is preserved in Jira.
+
+If an ADO work-item type has not been mapped for the selected Jira project, the tool lists the available Jira issue types and asks which one to use. It saves the mapping in `config.json` for future tickets. Before creating the ticket, review the project, issue type, summary, description, and duplicate-prevention label; answer `yes` or `no` (`y` and `n` are accepted) to confirm. If Jira rejects creation because a required field is missing, the tool displays the field error and any available choices in red, prompts for the value, and retries. The existing sync preflight and confirmation then run for comments, attachments, state, and field updates. If you decline that later sync, the created Jira ticket is kept and its key is shown so you can sync it later.
+
+Additional jurisdiction-specific fields can be added to the selected prefix in `config.json`. Add this as an entry inside the existing `ado_configs` object. Use each ADO field's reference name and the section label to show in Jira:
+
+```json
+"MBSD": {
+  "organization_url": "https://dev.azure.com/your-mbsd-org",
+  "jira_issue_type_mappings": {
+    "Product Backlog Item": "Change"
+  },
+  "jira_description_fields": [
+    {
+      "field_reference_name": "Custom.ReleaseImpact",
+      "label": "Release Impact"
+    }
+  ]
+}
+```
+
+Keep any existing issue-type mappings in that prefix's `jira_issue_type_mappings` object. The standard `Microsoft.VSTS.Common.AcceptanceCriteria` field is included automatically when present; `jira_description_fields` is for additional jurisdiction-specific fields.
+
+After you enter a Jira issue key, the script automatically loads and displays the Jira title/summary and selected ADO work item ID. It extracts the first standalone number with at least four digits; for example, `196236 - IRP-PRIO-INC000037757282 - Error message` and `BUG 522880 - MPI Registration` produce ADO IDs `196236` and `522880`, while the embedded incident number is ignored. If no four-or-more-digit number is found, the run stops instead of asking for a replacement ID. Detailed retrieval logs and the safety preflight are always shown. The preflight identifies the target Jira issue and source organizations, lists the comments, status changes, field values, and attachment URLs/dispositions planned for posting, and warns about oversized, unknown-size, and very large text values. Large comments and field values are sent in full rather than silently truncated; Jira rejection is reported as a failed item. The script then asks whether to post the planned updates to Jira; answer `yes` or `no` (`y` and `n` are accepted) to continue or cancel without Jira changes.
 
 Generated Jira comments use clear headings, regular-weight details, and a muted sync-reference footer instead of bracketed IDs. The footer supports retry reconciliation; older comments with bracketed markers are still recognized. Status and field-update comments identify the ADO work item and revision in their visible details.
 
 Non-status field update comments include the Azure DevOps field names, previous and new values, revision, and editor. HTML field values such as descriptions are converted to readable plain text, and formatting-only changes that render identically are omitted. State and audit-only fields are omitted because status comments already cover state changes. The initial work item creation revision is not treated as a field update. The first sync checks the latest revision; later runs process new revisions incrementally and retry any revision left pending by a prior failure.
 
-At the Jira issue-key prompt, press `F1` to display this README, `F2` to add an Azure DevOps organization, or `F3` to display the changelog. The `F2` flow asks for a Jira project-key prefix and Azure DevOps organization URL, then saves that mapping to the local `config.json` while retaining the existing Jira account settings. Add the new prefix's PAT to Windows as `AZDO_<PREFIX>_PAT` and restart the launcher so it can read the new environment variable. On non-Windows terminals, enter `F1`, `F2`, or `F3` as text instead of pressing the function key.
+At the Jira issue-key prompt, press `F1` to display this README, `F2` to add an Azure DevOps organization, or `F3` to display the changelog. Enter `C` to create a Jira ticket from one ADO work item. The `F2` flow asks for a Jira project-key prefix and Azure DevOps organization URL, then saves that mapping to the local `config.json` while retaining the existing Jira account settings. Add the new prefix's PAT to Windows as `AZDO_<PREFIX>_PAT` and restart the launcher so it can read the new environment variable. On non-Windows terminals, enter `F1`, `F2`, or `F3` as text instead of pressing the function key.
 
 Press the Up arrow at the Jira issue-key prompt to retry the ticket number used by the previous sync. The last ticket is restored in the prompt so it can be accepted with Enter or edited before the next run.
 
@@ -245,13 +272,21 @@ During first-time setup, enter each organization's project-key prefix and URL in
 
 ## Screenshots
 
-These sanitized captures show the current version and workflow:
+These sanitized captures show the current version and workflows:
 
-![Current Jira issue prompt with F1, F2, and F3 actions](screenshots/latest-jira-issue-prompt.svg)
+![Version 1.2.0 Jira issue prompt with F1, F2, F3, and C create-ticket actions](screenshots/latest-jira-issue-prompt.svg)
 
 ![Current sync preview with automatic summary and post confirmation](screenshots/latest-sync-preview.svg)
 
 ![Formatted Jira field-update comment with a muted sync-reference footer](screenshots/latest-field-update-comment.svg)
+
+![Jira ticket creation preview and y confirmation](screenshots/latest-ticket-creation-preview.svg)
+
+![Red Jira required-field error, available choices, and selection prompt](screenshots/latest-required-field-recovery.svg)
+
+![Jira description showing preserved ADO headings, emphasis, links, and nested lists](screenshots/latest-formatted-jira-description.svg)
+
+![Deleted Jira ticket mapping recovery followed by replacement creation](screenshots/latest-deleted-ticket-recovery.svg)
 
 Setup and environment-variable examples are indexed in [screenshots/README.md](screenshots/README.md).
 

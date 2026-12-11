@@ -4,6 +4,26 @@ Notable user-visible changes are recorded here for each release.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-11
+
+### Added
+
+- Opt-in Jira ticket creation from one Azure DevOps work item, with per-project issue-type mappings and ADO custom fields in the description.
+- Duplicate detection for created tickets and a review/confirmation step before Jira issue creation.
+
+### Changed
+
+- Confirmation prompts display `yes/no` and accept `y` or `n` as well as the full words.
+- Missing required Jira fields during ticket creation display available options in red and prompt for a value before retrying.
+- Required-field error messages avoid repeating a field name already included by Jira.
+- Required-field recovery supports Jira's documented `fields`-list create-metadata response.
+- The Jira issue prompt no longer advertises the Up-arrow retry shortcut.
+- ADO description and acceptance-criteria formatting is preserved when creating Jira tickets.
+
+### Fixed
+
+- Stale local mappings to deleted Jira tickets are removed so the linked ADO work item can be recreated.
+
 ## [1.1.1] - 2026-12-11
 
 ### Added

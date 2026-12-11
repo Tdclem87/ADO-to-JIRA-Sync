@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="1000" viewBox="0 0 1200 1000" role="img" aria-labelledby="title desc">
+  <title id="title">Jira description with preserved ADO formatting</title>
+  <desc id="desc">Sanitized Jira-style issue view showing headings, bold and italic text, links, and nested lists from an ADO work item.</desc>
+  <rect width="1200" height="1000" fill="#f4f5f7"/>
+  <rect x="24" y="24" width="1152" height="952" rx="8" fill="#ffffff" stroke="#dfe1e6" stroke-width="2"/>
+  <rect x="24" y="24" width="1152" height="58" rx="8" fill="#f7f8f9"/>
+  <text x="58" y="62" fill="#42526e" font-family="Arial, sans-serif" font-size="20" font-weight="700">DEMO-123 | Registration request</text>
+  <text x="58" y="130" fill="#172b4d" font-family="Arial, sans-serif" font-size="24" font-weight="700">Description</text>
+  <line x1="58" y1="148" x2="1140" y2="148" stroke="#dfe1e6"/>
+  <g font-family="Arial, sans-serif" font-size="20" fill="#172b4d">
+    <text x="62" y="194">ADO work item 1001:</text>
+    <text x="254" y="194" fill="#0052cc" text-decoration="underline">https://dev.azure.com/example-org/_workitems/edit/1001</text>
+    <text x="62" y="252" font-size="21" font-weight="700">Scope</text>
+    <text x="62" y="288" font-style="italic">Please see attachment for further details.</text>
+    <text x="62" y="340" font-size="21" font-weight="700">Deposit Financial Summary</text>
+    <text x="62" y="376" font-size="20" font-weight="700">Scenario 1: Remove USD-related columns</text>
+    <circle cx="78" cy="417" r="5"/>
+    <text x="98" y="424"><tspan font-weight="700">Given</tspan> a user opens the report</text>
+    <circle cx="78" cy="457" r="5"/>
+    <text x="98" y="464"><tspan font-weight="700">When</tspan> the report is generated</text>
+    <circle cx="78" cy="497" r="5"/>
+    <text x="98" y="504"><tspan font-weight="700">Then</tspan> the following columns are hidden:</text>
+    <circle cx="120" cy="538" r="4" fill="none" stroke="#172b4d" stroke-width="2"/>
+    <text x="140" y="545">Deposit Amount (USD)</text>
+    <circle cx="120" cy="578" r="4" fill="none" stroke="#172b4d" stroke-width="2"/>
+    <text x="140" y="585">Adjustment Amount (USD)</text>
+    <circle cx="120" cy="618" r="4" fill="none" stroke="#172b4d" stroke-width="2"/>
+    <text x="140" y="625">Total Amount Due (USD)</text>
+    <text x="62" y="690" font-size="21" font-weight="700">Ledger</text>
+    <circle cx="78" cy="728" r="5"/>
+    <text x="98" y="735">Invoice Amount USD</text>
+    <circle cx="78" cy="768" r="5"/>
+    <text x="98" y="775">System Credit Deposit USD</text>
+    <circle cx="78" cy="808" r="5"/>
+    <text x="98" y="815">Cash USD</text>
+  </g>
+  <text x="62" y="924" fill="#6b778c" font-family="Arial, sans-serif" font-size="15">SANITIZED EXAMPLE | FORMATTING SHOWN AS A REPRESENTATIVE JIRA VIEW</text>
+</svg>
