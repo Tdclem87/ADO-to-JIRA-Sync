@@ -4,6 +4,17 @@ Notable user-visible changes are recorded here for each release.
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-11
+
+### Changed
+
+- Interactive prompt text is displayed in green, while validation and error text remains red.
+- Required Jira field prompts use green text and remain visually separate from red Jira validation errors.
+- Jira status and field-update comments now lead with the useful state or field changes.
+- Field names are bold in bulleted "Updated fields" sections, while work item, revision, author, and timestamp metadata is displayed in muted gray.
+- ADO comment bodies remain prominent, with created-by and created-date metadata displayed in muted gray.
+- Legacy Jira comment formats remain supported for reconciliation so existing comments are not posted twice.
+
 ## [1.2.0] - 2026-12-11
 
 ### Added

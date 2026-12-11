@@ -16,7 +16,7 @@ from config import (
     BASE_DIR,
     ensure_environment_variables,
     ensure_setup,
-    get_error_input,
+    get_prompt_input,
     get_sync_target,
     get_required_environment_variable,
     print_error,
@@ -45,7 +45,7 @@ PREFLIGHT_TEXT_WARNING_CHARS = 30000
 
 
 def _confirm_sync(jira_issue_key):
-    response = input(
+    response = get_prompt_input(
         f"Post the planned updates to Jira issue {jira_issue_key}? (yes/no): "
     ).strip().lower()
     return response in {"y", "yes"}
@@ -151,9 +151,7 @@ def _work_item_event_identity(source_org, work_item_id, source_id):
 def _format_status_update_body(status_update):
     return (
         f"State changed from {format_ado_field_value(status_update['old_state'])} "
-        f"to {format_ado_field_value(status_update['state'])}\n"
-        f"Changed by: {status_update['changed_by']}\n"
-        f"Changed: {format_ado_timestamp(status_update['changed_date'])}"
+        f"to {format_ado_field_value(status_update['state'])}"
     )
 
 
@@ -164,12 +162,7 @@ def _format_field_update_body(field_update):
         f"{format_ado_field_value(change['new_value'])}"
         for field_name, change in field_update["fields"].items()
     ]
-    return (
-        f"Changed by: {field_update['changed_by']}\n"
-        f"Changed: {format_ado_timestamp(field_update['changed_date'])}\n\n"
-        "Updated fields:\n"
-        + "\n".join(field_lines)
-    )
+    return "Updated fields:\n" + "\n".join(field_lines)
 
 
 def _latest_state_updates(status_updates):
@@ -320,7 +313,9 @@ def _record_issue_creation_decision(
 
 
 def _confirm_jira_issue_creation():
-    response = input("Create this Jira ticket? (yes/no): ").strip().lower()
+    response = get_prompt_input(
+        "Create this Jira ticket? (yes/no): "
+    ).strip().lower()
     return response in {"y", "yes"}
 
 
@@ -396,7 +391,7 @@ def _prompt_for_required_jira_field(field_metadata, error_message):
         for index, option in enumerate(options, start=1):
             print_error(f"  {index}. {_jira_field_option_label(option)}")
         while True:
-            selection = get_error_input(
+            selection = get_prompt_input(
                 f"Choose an option number or enter its name for {field_name}: "
             ).strip()
             if selection.isdigit() and 1 <= int(selection) <= len(options):
@@ -419,7 +414,7 @@ def _prompt_for_required_jira_field(field_metadata, error_message):
             f"Jira did not provide selectable options for {field_name}; "
             "enter the required value."
         )
-        selected_value = get_error_input(f"{field_name}: ").strip()
+        selected_value = get_prompt_input(f"{field_name}: ").strip()
         if not selected_value:
             raise ValueError(f"A value is required for Jira field {field_name}.")
         schema = field_metadata.get("schema", {})
@@ -547,7 +542,7 @@ def _resolve_jira_issue_type(prefix, ado_work_item_type, jira_api_token):
     )
     print("Available Jira issue types: " + ", ".join(names))
     while True:
-        selected_name = input(
+        selected_name = get_prompt_input(
             f"Map '{ado_work_item_type}' to which Jira issue type? "
         ).strip()
         selected = available_types.get(selected_name.casefold())
@@ -559,7 +554,7 @@ def _resolve_jira_issue_type(prefix, ado_work_item_type, jira_api_token):
             )
             print(f"Saved mapping: {ado_work_item_type} -> {selected['name']}.")
             return selected
-        print("Enter one of the available Jira issue-type names.")
+        print_error("Enter one of the available Jira issue-type names.")
 
 
 def _build_jira_issue_description(prefix, work_item_id, ado_fields):
@@ -1774,11 +1769,23 @@ def run_sync():
         status_header = (
             "Azure DevOps status update\n"
             f"Work item: {work_item_status['work_item_id']}\n"
-            f"Revision: {work_item_status['revision']}"
+            f"Revision: {work_item_status['revision']}\n"
+            f"Changed by: {work_item_status['changed_by']}\n"
+            f"Changed: {format_ado_timestamp(work_item_status['changed_date'])}"
         )
         status_body = _format_status_update_body(work_item_status)
+        legacy_status_header = (
+            "Azure DevOps status update\n"
+            f"Work item: {work_item_status['work_item_id']}\n"
+            f"Revision: {work_item_status['revision']}"
+        )
+        legacy_status_body = (
+            f"{status_body}\n"
+            f"Changed by: {work_item_status['changed_by']}\n"
+            f"Changed: {format_ado_timestamp(work_item_status['changed_date'])}"
+        )
         legacy_text = [
-            jira_comment_matching_text(status_header, status_body),
+            jira_comment_matching_text(legacy_status_header, legacy_status_body),
             legacy_marker,
         ]
         existing_status = _find_jira_comment(
@@ -1901,11 +1908,30 @@ def run_sync():
         field_header = (
             "Azure DevOps field update\n"
             f"Work item: {field_update['work_item_id']}\n"
-            f"Revision: {field_update['revision']}"
+            f"Revision: {field_update['revision']}\n"
+            f"Changed by: {field_update['changed_by']}\n"
+            f"Changed: {format_ado_timestamp(field_update['changed_date'])}"
         )
         field_body = _format_field_update_body(field_update)
+        legacy_field_header = (
+            "Azure DevOps field update\n"
+            f"Work item: {field_update['work_item_id']}\n"
+            f"Revision: {field_update['revision']}"
+        )
+        field_lines = "\n".join(
+            f"{format_ado_field_name(field_name)}: "
+            f"{format_ado_field_value(change['old_value'])} -> "
+            f"{format_ado_field_value(change['new_value'])}"
+            for field_name, change in field_update["fields"].items()
+        )
+        legacy_field_body = (
+            f"Changed by: {field_update['changed_by']}\n"
+            f"Changed: {format_ado_timestamp(field_update['changed_date'])}\n\n"
+            "Updated fields:\n"
+            f"{field_lines}"
+        )
         legacy_text = [
-            jira_comment_matching_text(field_header, field_body),
+            jira_comment_matching_text(legacy_field_header, legacy_field_body),
             legacy_marker,
         ]
         existing_update = _find_jira_comment(

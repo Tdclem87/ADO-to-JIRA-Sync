@@ -36,7 +36,7 @@ class ConfigurationSetupTests(unittest.TestCase):
         with ExitStack() as stack:
             stack.enter_context(patch.object(config.sys, "stdout", terminal))
             stack.enter_context(
-                patch.object(sync_service, "get_error_input", return_value="2")
+                patch.object(sync_service, "get_prompt_input", return_value="2")
             )
             field_id, field_value = sync_service._prompt_for_required_jira_field(
                 field_metadata,
@@ -62,7 +62,7 @@ class ConfigurationSetupTests(unittest.TestCase):
         }
         with ExitStack() as stack:
             stack.enter_context(
-                patch.object(sync_service, "get_error_input", return_value="Urgent fix")
+                patch.object(sync_service, "get_prompt_input", return_value="Urgent fix")
             )
             with redirect_stdout(io.StringIO()):
                 field_id, field_value = sync_service._prompt_for_required_jira_field(
@@ -153,7 +153,7 @@ class ConfigurationSetupTests(unittest.TestCase):
                 patch.object(sync_service, "_confirm_jira_issue_creation", return_value=True)
             )
             stack.enter_context(
-                patch.object(sync_service, "get_error_input", return_value="2")
+                patch.object(sync_service, "get_prompt_input", return_value="2")
             )
             with redirect_stdout(io.StringIO()):
                 issue_key, reused = sync_service._create_or_reuse_jira_issue(
@@ -787,6 +787,18 @@ class ConfigurationSetupTests(unittest.TestCase):
 
         self.assertIn(config.ANSI_RED, prompt)
 
+    def test_prompt_input_uses_green_ansi_in_interactive_console(self):
+        terminal = io.StringIO()
+        terminal.isatty = lambda: True
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(config.sys, "stdout", terminal))
+            stack.enter_context(
+                patch("builtins.input", side_effect=lambda prompt: prompt)
+            )
+            prompt = config.get_prompt_input("Jira issue key: ")
+
+        self.assertIn(config.ANSI_GREEN, prompt)
+
     def test_environment_variable_prompt_uses_yes_no_and_accepts_y_n(self):
         runtime_config = Mock()
         runtime_config.ado_configs = {}
@@ -1080,9 +1092,15 @@ class SyncLedgerTests(unittest.TestCase):
         self.assertEqual(content[0]["type"], "heading")
         self.assertEqual(content[0]["attrs"], {"level": 3})
         self.assertEqual(content[0]["content"][0]["text"], "Azure DevOps field update")
-        self.assertEqual(content[1]["type"], "paragraph")
-        self.assertEqual(content[2]["type"], "paragraph")
-        self.assertNotIn("marks", content[2]["content"][0])
+        self.assertEqual(content[1]["type"], "heading")
+        self.assertEqual(content[1]["attrs"], {"level": 4})
+        self.assertEqual(content[1]["content"][0]["text"], "Updated fields")
+        self.assertEqual(content[2]["type"], "bulletList")
+        field_text = content[2]["content"][0]["content"][0]["content"][0]["text"]
+        self.assertEqual(field_text, "Column:")
+        metadata = content[3]["content"][0]
+        self.assertIn("Work item: 523291", metadata["text"])
+        self.assertEqual(metadata["marks"][0]["attrs"]["color"], "#6B778C")
         self.assertNotIn(
             "ADO_TO_JIRA",
             "".join(item.get("text", "") for item in content[0]["content"]),
@@ -1464,7 +1482,8 @@ class SyncLedgerTests(unittest.TestCase):
         self.assertEqual(update["changed_by"], "Caleb Irving")
         self.assertNotIn("state_change", update)
         body = sync_service._format_field_update_body(update)
-        self.assertIn("Changed by: Caleb Irving", body)
+        self.assertIn("Updated fields:", body)
+        self.assertNotIn("Changed by:", body)
         self.assertIn("Acceptance Criteria: old -> new", body)
         self.assertIn("Root Cause: (empty) -> Data issue", body)
         self.assertIn(
@@ -1506,7 +1525,7 @@ class SyncLedgerTests(unittest.TestCase):
             }
         )
         self.assertIn("Committed to Done", body)
-        self.assertIn("Caleb Irving", body)
+        self.assertNotIn("Changed by:", body)
 
     def test_only_latest_state_transition_is_returned_per_work_item(self):
         earlier = {"work_item_id": 42, "revision": 12, "state": "Committed"}

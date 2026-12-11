@@ -432,15 +432,116 @@ def add_jira_comment(
                 "content": jira_text_nodes(header_title),
             }
         )
-    if separator and header_details:
-        content.append(
-            {"type": "paragraph", "content": jira_text_nodes(header_details)}
-        )
     if comment_body:
+        body_lines = comment_body.splitlines()
+        metadata_labels = ("Changed by:", "Changed:", "Created by:", "Created:")
+        metadata_lines = [
+            line for line in body_lines
+            if line.startswith(metadata_labels)
+        ]
+        body_lines = [
+            line for line in body_lines
+            if not line.startswith(metadata_labels)
+        ]
+
+        updated_fields_index = next(
+            (
+                index
+                for index, line in enumerate(body_lines)
+                if line.strip().casefold() == "updated fields:"
+            ),
+            None,
+        )
+        if updated_fields_index is not None:
+            intro_lines = [line for line in body_lines[:updated_fields_index] if line.strip()]
+            for intro in intro_lines:
+                content.append(
+                    {"type": "paragraph", "content": jira_text_nodes(intro)}
+                )
+            content.append(
+                {
+                    "type": "heading",
+                    "attrs": {"level": 4},
+                    "content": [{"type": "text", "text": "Updated fields"}],
+                }
+            )
+            bullets = []
+            for field_line in body_lines[updated_fields_index + 1:]:
+                if not field_line.strip():
+                    continue
+                field_name, separator_text, change = field_line.partition(": ")
+                item_content = []
+                if separator_text:
+                    item_content.append(
+                        {
+                            "type": "text",
+                            "text": f"{field_name}:",
+                            "marks": [{"type": "strong"}],
+                        }
+                    )
+                    item_content.append({"type": "text", "text": f" {change}"})
+                else:
+                    item_content.append({"type": "text", "text": field_line})
+                bullets.append(
+                    {
+                        "type": "listItem",
+                        "content": [
+                            {"type": "paragraph", "content": item_content}
+                        ],
+                    }
+                )
+            if bullets:
+                content.append({"type": "bulletList", "content": bullets})
+        else:
+            body_text = "\n".join(body_lines).strip()
+            if body_text:
+                content.append(
+                    {
+                        "type": "paragraph",
+                        "content": jira_text_nodes(body_text),
+                    }
+                )
+
+        metadata = []
+        if separator and header_details:
+            metadata.extend(
+                line for line in header_details.splitlines() if line.strip()
+            )
+        metadata.extend(line for line in metadata_lines if line.strip())
+        if metadata:
+            content.append(
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": " · ".join(metadata),
+                            "marks": [
+                                {
+                                    "type": "textColor",
+                                    "attrs": {"color": "#6B778C"},
+                                }
+                            ],
+                        }
+                    ],
+                }
+            )
+    elif separator and header_details:
         content.append(
             {
                 "type": "paragraph",
-                "content": jira_text_nodes(comment_body),
+                "content": [
+                    {
+                        "type": "text",
+                        "text": header_details,
+                        "marks": [
+                            {
+                                "type": "textColor",
+                                "attrs": {"color": "#6B778C"},
+                            }
+                        ],
+                    }
+                ],
             }
         )
     if attachment_links:

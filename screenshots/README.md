@@ -4,7 +4,7 @@ Store screenshots of the Azure DevOps to Jira Sync application in this folder.
 
 Current-version screenshots (sanitized SVG examples):
 
-- [Jira issue prompt](latest-jira-issue-prompt.svg) - version 1.2.0 display and F1/F2/F3/C actions
+- [Jira issue prompt](latest-jira-issue-prompt.svg) - version 1.3.0 display and F1/F2/F3/C actions
 - [Sync preview](latest-sync-preview.svg) - automatic summary, detailed preflight, post confirmation, and run summary
 - [Field update comment](latest-field-update-comment.svg) - clear heading, regular-weight details, and muted sync-reference footer
 - [Jira ticket creation preview](latest-ticket-creation-preview.svg) - create one ticket from an ADO work item and confirm with `y`

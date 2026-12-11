@@ -25,6 +25,7 @@ APP_VERSION = next(
 )
 DEFAULT_MAX_ATTACHMENT_SIZE_MB = 100
 ANSI_RED = "\033[31m"
+ANSI_GREEN = "\033[32m"
 ANSI_RESET = "\033[0m"
 
 
@@ -48,6 +49,17 @@ def get_error_input(prompt):
         and stream.isatty()
     ):
         prompt = f"{ANSI_RED}{prompt}{ANSI_RESET}"
+    return input(prompt)
+
+
+def get_prompt_input(prompt):
+    stream = sys.stdout
+    if (
+        os.environ.get("NO_COLOR") is None
+        and hasattr(stream, "isatty")
+        and stream.isatty()
+    ):
+        prompt = f"{ANSI_GREEN}{prompt}{ANSI_RESET}"
     return input(prompt)
 
 
@@ -152,7 +164,7 @@ def configure_logging():
 
 
 def get_required_input(prompt):
-    value = input(prompt).strip()
+    value = get_prompt_input(prompt).strip()
     if not value:
         raise ValueError(f"{prompt.rstrip(': ')} is required.")
     return value
@@ -255,7 +267,7 @@ def view_readme():
         return
 
     print("\n" + readme_path.read_text(encoding="utf-8"))
-    input("Press Enter to continue...")
+    get_prompt_input("Press Enter to continue...")
 
 
 def view_changelog():
@@ -265,15 +277,21 @@ def view_changelog():
         return
 
     print("\n" + changelog_path.read_text(encoding="utf-8"))
-    input("Press Enter to continue...")
+    get_prompt_input("Press Enter to continue...")
 
 
 def read_console_input_or_function_key(prompt, previous_value=None):
     if os.name != "nt":
-        return input(prompt).strip()
+        return get_prompt_input(prompt).strip()
 
     import msvcrt
 
+    if (
+        os.environ.get("NO_COLOR") is None
+        and hasattr(sys.stdout, "isatty")
+        and sys.stdout.isatty()
+    ):
+        prompt = f"{ANSI_GREEN}{prompt}{ANSI_RESET}"
     print(prompt, end="", flush=True)
     characters = []
     while True:
@@ -322,10 +340,10 @@ def add_organization_configuration():
             "Jira project-key prefix (for example NEWORG): "
         ).upper()
         if not re.fullmatch(r"[A-Z][A-Z0-9]*", prefix):
-            print("Use letters and numbers, starting with a letter.")
+            print_error("Use letters and numbers, starting with a letter.")
             continue
         if any(existing.upper() == prefix for existing in RUNTIME.config.ado_configs):
-            print(f"The prefix {prefix} is already configured.")
+            print_error(f"The prefix {prefix} is already configured.")
             continue
         break
 
@@ -336,12 +354,12 @@ def add_organization_configuration():
         parsed_url = urlparse(organization_url)
         if parsed_url.scheme in {"http", "https"} and parsed_url.netloc:
             break
-        print("Enter a valid URL beginning with http:// or https://.")
+        print_error("Enter a valid URL beginning with http:// or https://.")
 
     configuration = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     ado_configs = configuration.setdefault("ado_configs", {})
     if any(existing.upper() == prefix for existing in ado_configs):
-        print(f"The prefix {prefix} is already configured.")
+        print_error(f"The prefix {prefix} is already configured.")
         load_configuration()
         return
 
@@ -405,27 +423,27 @@ def get_sync_target():
                 )
                 if configured_prefix:
                     break
-                print(f"Choose one of the configured prefixes: {valid_prefixes}.")
+                print_error(f"Choose one of the configured prefixes: {valid_prefixes}.")
 
             while True:
                 work_item_id = get_required_input("ADO work item ID: ")
                 if re.fullmatch(r"\d{4,}", work_item_id):
                     break
-                print("Enter a numeric ADO work item ID with at least four digits.")
+                print_error("Enter a numeric ADO work item ID with at least four digits.")
             return {
                 "mode": "create",
                 "prefix": configured_prefix,
                 "work_item_id": work_item_id,
             }
         if not value:
-            print("A Jira issue key is required.")
+            print_error("A Jira issue key is required.")
             continue
         return {"mode": "sync", "jira_issue_key": value}
 
 
 def launch_windows_environment_variables():
     if os.name != "nt":
-        print("Windows environment variables can only be opened on Windows.")
+        print_error("Windows environment variables can only be opened on Windows.")
         return
 
     try:
@@ -435,7 +453,7 @@ def launch_windows_environment_variables():
         )
         print("Opened the Windows Environment Variables window.")
     except OSError as error:
-        print(f"Could not open the environment variables editor: {error}")
+        print_error(f"Could not open the environment variables editor: {error}")
 
 
 def prompt_for_configuration():
@@ -454,13 +472,13 @@ def prompt_for_configuration():
             if prefix == "F4":
                 if ado_configs:
                     break
-                print("Configure at least one organization before continuing.")
+                print_error("Configure at least one organization before continuing.")
                 continue
             if not re.fullmatch(r"[A-Z][A-Z0-9]*", prefix):
-                print("Use letters and numbers, starting with a letter.")
+                print_error("Use letters and numbers, starting with a letter.")
                 continue
             if prefix in ado_configs:
-                print(f"The prefix {prefix} is already configured.")
+                print_error(f"The prefix {prefix} is already configured.")
                 continue
             break
         if prefix == "F4":
@@ -474,7 +492,7 @@ def prompt_for_configuration():
             parsed_url = urlparse(organization_url)
             if parsed_url.scheme in {"http", "https"} and parsed_url.netloc:
                 break
-            print("Enter a valid URL beginning with http:// or https://.")
+            print_error("Enter a valid URL beginning with http:// or https://.")
         ado_configs[prefix] = {"organization_url": organization_url}
         print(
             f"Added {prefix}. Enter another organization or press F4 "
@@ -534,13 +552,13 @@ def ensure_environment_variables():
     print("7. Select OK on each window to save the changes.")
     print("8. Close and reopen PowerShell, Command Prompt, or VS Code.")
 
-    response = input(
+    response = get_prompt_input(
         "Open Windows Environment Variables now to add them? (yes/no): "
     ).strip().lower()
     if response in {"y", "yes"}:
         launch_windows_environment_variables()
 
-    input("After you add the missing values, press Enter to continue...")
+    get_prompt_input("After you add the missing values, press Enter to continue...")
 
 
 def ensure_setup():
