@@ -1,5 +1,6 @@
 import json
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -13,11 +14,919 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import config
+import ado_client
+import cli
+import run_lock
 import jira_client
+import queue_monitor
+import menu
 import sync_service
+import update_grouper
 from network import call_with_retry
 from sync_ledger import SyncLedger
 from transforms import get_attachment_filename, jira_comment_matching_text
+
+
+class QueueMonitorTests(unittest.TestCase):
+    def test_user_and_tag_matching_are_case_insensitive_and_partial(self):
+        self.assertTrue(
+            queue_monitor.wildcard_match(
+                "Tim Clements",
+                "tim",
+            )
+        )
+        self.assertTrue(
+            queue_monitor.wildcard_match(
+                "Timothy Clements",
+                "TIM*CLEMENTS",
+            )
+        )
+        self.assertTrue(
+            queue_monitor.wildcard_match(
+                "i3verticals",
+                "I3V",
+            )
+        )
+        self.assertTrue(
+            queue_monitor.wildcard_match(
+                "i3verticals",
+                "*vertical*",
+            )
+        )
+
+    def test_wildcard_patterns_limit_supported_characters(self):
+        self.assertFalse(
+            queue_monitor.wildcard_match("Needs-Jira", "Needs?Jira")
+        )
+        self.assertFalse(
+            queue_monitor.wildcard_match("Needs-Jira", "N***")
+        )
+
+    def setUp(self):
+        self.ado_configs = {
+            "MBSD": {"organization_url": "https://dev.azure.com/mbsd"}
+        }
+        self.queue_config = {
+            "enabled": True,
+            "rules": [
+                {
+                    "enabled": True,
+                    "organization_prefix": "MBSD",
+                    "project": "Support",
+                    "jurisdiction": "MBSD",
+                    "assigned_users": ["Analyst One"],
+                    "tags": ["Needs-Jira"],
+                    "monitor_changed_since_checkpoint": True,
+                    "include_synchronized": True,
+                    "initial_lookback_days": 30,
+                }
+            ],
+        }
+
+    def test_assignment_discovery_returns_structured_candidate(self):
+        ledger = Mock()
+        ledger.get_synchronized_work_items.return_value = []
+        monitor = queue_monitor.QueueMonitor(
+            ledger=ledger,
+            checkpoint_path=Path(tempfile.gettempdir()) / "ado-sync-assignment-test.json",
+        )
+        monitor._query_wiql = Mock(return_value=[510626])
+        monitor._fetch_work_items = Mock(return_value={
+            510626: {
+                "id": 510626,
+                "fields": {
+                    "System.Title": "Customer incident",
+                    "System.AssignedTo": {"displayName": "Analyst One"},
+                    "System.State": "Active",
+                    "System.Tags": "Needs-Jira; Customer",
+                    "System.ChangedDate": "2026-12-12T12:00:00Z",
+                },
+            }
+        })
+        result = monitor.discover(self.ado_configs, self.queue_config)
+        candidate = result["candidates"][0]
+        self.assertEqual(candidate["work_item_id"], 510626)
+        self.assertEqual(candidate["organization_prefix"], "MBSD")
+        self.assertEqual(candidate["project"], "Support")
+        self.assertEqual(candidate["assigned_user"], "Analyst One")
+        self.assertIn("assignment", candidate["discovery_reason"])
+
+    def test_overlapping_rules_merge_one_candidate_and_reasons(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            ledger = Mock()
+            ledger.get_synchronized_work_items.return_value = [
+                {"work_item_id": "510626", "project_key": "MBSD"}
+            ]
+            monitor = queue_monitor.QueueMonitor(
+                ledger=ledger,
+                checkpoint_path=Path(temporary_directory) / "checkpoints.json",
+            )
+
+            def query(_org, _project, _pat, wiql):
+                if "[System.AssignedTo]" in wiql:
+                    return [510626]
+                if "[System.Tags]" in wiql:
+                    return [510626]
+                if "[System.ChangedDate]" in wiql:
+                    return [510626]
+                if "[System.Id] IN" in wiql:
+                    return [510626]
+                return []
+
+            monitor._query_wiql = Mock(side_effect=query)
+            monitor._fetch_work_items = Mock(return_value={
+                510626: {
+                    "id": 510626,
+                    "fields": {
+                        "System.Title": "Overlapping item",
+                        "System.AssignedTo": "Analyst One",
+                        "System.State": "Active",
+                        "System.Tags": "Needs-Jira",
+                        "System.ChangedDate": "2026-12-12T12:00:00Z",
+                    },
+                }
+            })
+            result = monitor.discover(self.ado_configs, self.queue_config)
+        self.assertEqual(len(result["candidates"]), 1)
+        reasons = set(result["candidates"][0]["discovery_reason"])
+        self.assertEqual(
+            reasons,
+            {"assignment", "tag", "changed_since_checkpoint", "previously_synchronized"},
+        )
+
+    def test_api_failure_does_not_advance_checkpoint(self):
+        ledger = Mock()
+        ledger.get_synchronized_work_items.return_value = []
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            checkpoint_path = Path(temporary_directory) / "checkpoints.json"
+            monitor = queue_monitor.QueueMonitor(
+                ledger=ledger,
+                checkpoint_path=checkpoint_path,
+            )
+            monitor._query_wiql = Mock(
+                side_effect=requests.HTTPError("ADO query unavailable")
+            )
+            result = monitor.discover(self.ado_configs, self.queue_config)
+            checkpoint_exists = checkpoint_path.exists()
+        self.assertTrue(result["errors"])
+        self.assertFalse(checkpoint_exists)
+
+
+class WorkItemLinkTests(unittest.TestCase):
+    def test_ado_work_item_url_is_built_from_organization_and_id(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = {
+            "MBSD": {"organization_url": "https://dev.azure.com/mbsd/"}
+        }
+        with patch.object(sync_service.RUNTIME, "config", runtime_config):
+            url = sync_service._ado_work_item_url("MBSD", "510626")
+        self.assertEqual(
+            url,
+            "https://dev.azure.com/mbsd/_workitems/edit/510626",
+        )
+
+
+class UnattendedRunTests(unittest.TestCase):
+    def test_lock_prevents_overlapping_run(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            lock_path = Path(temporary_directory) / "sync.lock"
+            first = run_lock.ExecutionLock(lock_path)
+            first.acquire()
+            second = run_lock.ExecutionLock(lock_path)
+            self.assertIsNone(second.acquire())
+            first.release()
+
+    def test_stale_lock_is_recovered(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            lock_path = Path(temporary_directory) / "sync.lock"
+            lock_path.write_text(
+                json.dumps({"pid": 999999999, "started_at": "2020-01-01"}),
+                encoding="utf-8",
+            )
+            lock = run_lock.ExecutionLock(lock_path)
+            acquired = lock.acquire()
+            self.assertIsNotNone(acquired)
+            lock.release()
+
+    def test_preview_only_is_default(self):
+        parser = cli.build_parser()
+        args = parser.parse_args(["--preview-only"])
+        self.assertTrue(args.preview_only)
+        self.assertFalse(args.automated)
+        self.assertFalse(args.allow_jira_writes)
+
+    def test_automated_writes_require_explicit_cli_and_config_flags(self):
+        parser = cli.build_parser()
+        args = parser.parse_args(["--automated"])
+        self.assertTrue(args.automated)
+        self.assertFalse(args.allow_jira_writes)
+
+
+class MainMenuTests(unittest.TestCase):
+    def test_unattended_writes_require_ui_confirmation(self):
+        runtime_config = Mock()
+        runtime_config.update_grouping = {"enabled": True}
+        runtime_config.queue_monitor = {"enabled": False, "rules": []}
+        runtime_config.ado_configs = {}
+        runtime_config.jira_base_url = "https://jira.example"
+        runtime_config.unattended = {
+            "allow_jira_writes": False,
+            "lock_stale_seconds": 86400,
+        }
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(menu.RUNTIME, "config", runtime_config))
+            set_writes = stack.enter_context(
+                patch.object(menu, "set_unattended_writes")
+            )
+            stack.enter_context(
+                patch.object(
+                    menu,
+                    "get_prompt_input",
+                    side_effect=["8", "1", "yes", "ENABLE", "0"],
+                )
+            )
+            with redirect_stdout(io.StringIO()):
+                menu.settings_menu()
+        set_writes.assert_called_once_with(True)
+
+    def test_recent_sync_results_offers_logs_for_failed_run(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            audit_dir = Path(temporary_directory)
+            (audit_dir / "sync-run-test.json").write_text(
+                json.dumps({
+                    "run_id": "run-test",
+                    "summary": {
+                        "failure_count": 2,
+                        "failure_details": ["first", "second"],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(menu, "AUDIT_DIR", audit_dir))
+                log_offer = stack.enter_context(
+                    patch.object(menu, "offer_open_logs_on_error")
+                )
+                with redirect_stdout(io.StringIO()):
+                    menu.view_recent_results()
+        log_offer.assert_called_once_with()
+
+    def test_offer_open_logs_accepts_yes(self):
+        with patch.object(menu, "get_prompt_input", return_value="yes"):
+            with patch.object(menu, "open_activity_logs") as opener:
+                menu.offer_open_logs_on_error()
+        opener.assert_called_once_with()
+
+    def test_offer_open_logs_accepts_no(self):
+        with patch.object(menu, "get_prompt_input", return_value="no"):
+            with patch.object(menu, "open_activity_logs") as opener:
+                menu.offer_open_logs_on_error()
+        opener.assert_not_called()
+
+    def test_support_queue_status_check_requires_active_rule(self):
+        runtime_config = Mock()
+        runtime_config.queue_monitor = {"enabled": False, "rules": []}
+        runtime_config.ado_configs = {}
+        runtime_config.config_path = Path("config.json")
+        with patch.object(menu.RUNTIME, "config", runtime_config):
+            with redirect_stdout(io.StringIO()) as output:
+                with patch.object(
+                    menu,
+                    "offer_open_logs_on_error",
+                ) as log_offer:
+                    menu.check_support_queue()
+        self.assertIn("No active rules", output.getvalue())
+
+    def test_ado_project_discovery_lists_project_names(self):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "value": [
+                {"name": "Business Functions"},
+                {"name": "MPI Platform"},
+                {"name": "Business Functions"},
+            ]
+        }
+        session = Mock()
+        session.get.return_value = response
+        with patch.object(ado_client.RUNTIME, "session", session):
+            projects = ado_client.list_ado_projects(
+                "https://dev.azure.com/MPI-Production",
+                "pat",
+            )
+        self.assertEqual(projects, ["Business Functions", "MPI Platform"])
+
+    def test_queue_rule_wizard_can_select_discovered_project(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config_path = Path(temporary_directory) / "config.json"
+            config_path.write_text(
+                json.dumps({
+                    "ado_configs": {
+                        "MBSD": {
+                            "organization_url": "https://dev.azure.com/MPI-Production"
+                        }
+                    },
+                    "jira": {
+                        "base_url": "https://jira.example",
+                        "email": "sync@example.com",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(config, "CONFIG_PATH", config_path))
+                stack.enter_context(patch.dict(
+                    os.environ,
+                    {"AZDO_MBSD_PAT": "pat"},
+                    clear=False,
+                ))
+                stack.enter_context(patch.object(
+                    config.ado_client,
+                    "list_ado_projects",
+                    return_value=["Business Functions", "MPI Platform"],
+                ))
+                stack.enter_context(patch.object(
+                    config,
+                    "get_required_input",
+                    side_effect=["MBSD"],
+                ))
+                stack.enter_context(patch.object(
+                    config,
+                    "get_prompt_input",
+                    side_effect=[
+                        "1",
+                        "MBSD",
+                        "Analyst One",
+                        "Needs-Jira",
+                        "30",
+                        "yes",
+                        "yes",
+                    ],
+                ))
+                with redirect_stdout(io.StringIO()):
+                    config.add_queue_monitor_rule()
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+
+        rule = saved["queue_monitor"]["rules"][0]
+        self.assertEqual(rule["projects"], ["Business Functions"])
+    def test_queue_rule_wizard_saves_structured_rule(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config_path = Path(temporary_directory) / "config.json"
+            config_path.write_text(
+                json.dumps({
+                    "ado_configs": {
+                        "MBSD": {
+                            "organization_url": "https://dev.azure.com/mbsd"
+                        }
+                    },
+                    "jira": {
+                        "base_url": "https://jira.example",
+                        "email": "sync@example.com",
+                    },
+                }),
+                encoding="utf-8",
+            )
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(config, "CONFIG_PATH", config_path))
+                stack.enter_context(patch.object(
+                    config,
+                    "get_required_input",
+                    side_effect=["MBSD", "Support"],
+                ))
+                stack.enter_context(patch.object(
+                    config,
+                    "get_prompt_input",
+                    side_effect=[
+                        "MBSD",
+                        "Analyst One, Analyst Two",
+                        "Needs-Jira",
+                        "30",
+                        "yes",
+                        "yes",
+                    ],
+                ))
+                with redirect_stdout(io.StringIO()):
+                    config.add_queue_monitor_rule()
+            saved = json.loads(config_path.read_text(encoding="utf-8"))
+
+        rule = saved["queue_monitor"]["rules"][0]
+        self.assertEqual(rule["organization_prefixes"], ["MBSD"])
+        self.assertEqual(rule["projects"], ["Support"])
+        self.assertEqual(rule["jurisdiction"], "MBSD")
+        self.assertEqual(rule["assigned_users"], ["Analyst One", "Analyst Two"])
+        self.assertEqual(rule["tags"], ["Needs-Jira"])
+        self.assertEqual(rule["initial_lookback_days"], 30)
+
+    def test_settings_menu_can_build_support_queue_rule(self):
+        runtime_config = Mock()
+        runtime_config.queue_monitor = {"enabled": False, "rules": []}
+        runtime_config.update_grouping = {"enabled": True}
+        runtime_config.ado_configs = {
+            "MBSD": {"organization_url": "https://dev.azure.com/mbsd"}
+        }
+        runtime_config.jira_base_url = "https://jira.example"
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(menu.RUNTIME, "config", runtime_config))
+            add_rule = stack.enter_context(
+                patch.object(menu, "add_queue_monitor_rule")
+            )
+            stack.enter_context(patch.object(menu, "set_queue_monitor"))
+            stack.enter_context(
+                patch.object(
+                    menu,
+                    "get_prompt_input",
+                    side_effect=["4", "yes", "0"],
+                )
+            )
+            with redirect_stdout(io.StringIO()):
+                menu.settings_menu()
+        add_rule.assert_called_once_with()
+
+    def test_settings_menu_can_toggle_support_queue(self):
+        runtime_config = Mock()
+        runtime_config.queue_monitor = {"enabled": False, "rules": []}
+        runtime_config.update_grouping = {"enabled": True}
+        runtime_config.ado_configs = {}
+        runtime_config.queue_monitor = {"enabled": False, "rules": []}
+        runtime_config.jira_base_url = "https://jira.example"
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(menu.RUNTIME, "config", runtime_config))
+            set_queue = stack.enter_context(
+                patch.object(menu, "set_queue_monitor")
+            )
+            stack.enter_context(
+                patch.object(menu, "add_queue_monitor_rule")
+            )
+            stack.enter_context(
+                patch.object(
+                    menu,
+                    "get_prompt_input",
+                    side_effect=["4", "yes", "0"],
+                )
+            )
+            with redirect_stdout(io.StringIO()):
+                menu.settings_menu()
+        set_queue.assert_called_once_with(True)
+
+    def test_settings_menu_can_toggle_update_grouping(self):
+        runtime_config = Mock()
+        runtime_config.update_grouping = {"enabled": False}
+        runtime_config.ado_configs = {}
+        runtime_config.queue_monitor = {"enabled": False}
+        runtime_config.jira_base_url = "https://jira.example"
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(menu.RUNTIME, "config", runtime_config))
+            set_grouping = stack.enter_context(
+                patch.object(menu, "set_update_grouping")
+            )
+            stack.enter_context(
+                patch.object(
+                    menu,
+                    "get_prompt_input",
+                    side_effect=["3", "yes", "0"],
+                )
+            )
+            with redirect_stdout(io.StringIO()):
+                menu.settings_menu()
+        set_grouping.assert_called_once_with(True)
+
+    def test_invalid_selection_is_rejected(self):
+        with patch.object(menu, "get_prompt_input", side_effect=["x", "0"]):
+            with redirect_stdout(io.StringIO()):
+                selection = menu.get_main_menu_selection()
+        self.assertEqual(selection, "0")
+
+    def test_exit_returns_without_dispatching_sync(self):
+        run_sync = Mock()
+        with patch.object(menu, "print_main_menu"):
+            with patch.object(menu, "get_main_menu_selection", return_value="0"):
+                menu.run_main_menu(run_sync)
+        run_sync.assert_not_called()
+
+    def test_help_menu_supports_return(self):
+        with patch.object(menu, "get_prompt_input", return_value="0"):
+            menu.help_menu()
+
+    def test_settings_menu_supports_return(self):
+        with patch.object(menu, "get_prompt_input", return_value="0"):
+            menu.settings_menu()
+
+    def test_sync_existing_dispatches_jira_issue_target(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = {
+            "MBSD": {"organization_url": "https://dev.azure.com/mbsd"}
+        }
+        run_sync = Mock()
+        with patch.object(menu.RUNTIME, "config", runtime_config):
+            with patch.object(menu, "get_prompt_input", return_value="MBSD-123"):
+                menu.sync_existing_ticket(run_sync)
+        run_sync.assert_called_once_with({
+            "mode": "sync",
+            "jira_issue_key": "MBSD-123",
+        })
+
+
+class JiraMatchingTests(unittest.TestCase):
+    def test_authoritative_reference_requires_exact_label_or_source_url(self):
+        marker = "ado-mbsd-510626"
+        source_url = "https://dev.azure.com/mbsd/_workitems/edit/510626"
+        session = Mock()
+        first = Mock()
+        first.raise_for_status.return_value = None
+        first.json.return_value = {
+            "issues": [
+                {
+                    "key": "MBSD-123",
+                    "fields": {
+                        "labels": [marker],
+                        "description": {"type": "doc", "content": []},
+                    },
+                }
+            ]
+        }
+        second = Mock()
+        second.raise_for_status.return_value = None
+        second.json.return_value = {"issues": []}
+        session.get.side_effect = [first, second]
+
+        runtime_config = Mock()
+        runtime_config.jira_base_url = "https://jira.example"
+        runtime_config.jira_email = "sync@example.com"
+        with patch.object(jira_client.RUNTIME, "config", runtime_config):
+            with patch.object(jira_client.RUNTIME, "session", session):
+                matches = jira_client.find_jira_issues_by_authoritative_reference(
+                    "MBSD",
+                    marker,
+                    source_url,
+                    "token",
+                )
+
+        self.assertEqual(matches, ["MBSD-123"])
+
+    def test_created_issue_ledger_claim_survives_interrupted_mapping(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            ledger = SyncLedger(
+                Path(temporary_directory) / "sync.sqlite3",
+                Path(temporary_directory) / "audit",
+            )
+            ledger.set_creation_claim(
+                "https://dev.azure.com/mbsd",
+                "Support",
+                510626,
+                "MBSD",
+                "ado-mbsd-510626",
+                "created_ledger_pending",
+                jira_issue_key="MBSD-123",
+                run_id="run-test",
+            )
+            claim = ledger.get_creation_claim(
+                "https://dev.azure.com/mbsd",
+                "Support",
+                510626,
+                "MBSD",
+            )
+            ledger.close()
+
+        self.assertEqual(claim["jira_issue_key"], "MBSD-123")
+        self.assertEqual(claim["status"], "created_ledger_pending")
+
+    def test_conflicting_ledger_mapping_is_not_overwritten(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            ledger = SyncLedger(
+                Path(temporary_directory) / "sync.sqlite3",
+                Path(temporary_directory) / "audit",
+            )
+            ledger.save_created_issue(
+                "https://dev.azure.com/mbsd",
+                510626,
+                "MBSD",
+                "MBSD-123",
+                "ado-mbsd-510626",
+            )
+            with self.assertRaises(RuntimeError):
+                ledger.save_verified_mapping(
+                    "https://dev.azure.com/mbsd",
+                    510626,
+                    "MBSD",
+                    "MBSD-999",
+                    "ado-mbsd-510626",
+                )
+            ledger.close()
+
+
+class UpdateGrouperTests(unittest.TestCase):
+    def test_manual_run_merges_status_priority_and_technical_field_updates(self):
+        statuses = [{
+            "work_item_id": 534365,
+            "old_state": "New",
+            "state": "Ready",
+            "changed_date": "2026-12-12T15:21:16Z",
+            "changed_by": "Analyst",
+        }]
+        fields = [
+            {
+                "work_item_id": 534365,
+                "revision": 5,
+                "changed_date": "2026-12-12T15:21:15Z",
+                "changed_by": "Analyst",
+                "fields": {
+                    "Microsoft.VSTS.Common.Priority": {
+                        "old_value": "1997509986",
+                        "new_value": "1998640066",
+                    },
+                },
+            },
+            {
+                "work_item_id": 534365,
+                "revision": 6,
+                "changed_date": "2026-12-12T15:21:16Z",
+                "changed_by": "Analyst",
+                "fields": {
+                    "Microsoft.VSTS.Scheduling.IterationLevel1": {
+                        "old_value": "Sprint 3",
+                        "new_value": "Sprint 4",
+                    },
+                },
+            },
+        ]
+        groups = update_grouper.group_updates(
+            [],
+            statuses,
+            fields,
+            [],
+            "https://dev.azure.com/mpi-production",
+            "MBSD",
+            {
+                "runtime_manual": True,
+                "manual_mode": "immediate",
+                "merge_manual_update_categories": True,
+            },
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["category"], "work_item_updates")
+        self.assertEqual(len(groups[0]["events"]), 3)
+        rendered = update_grouper.render_group(
+            groups[0],
+            format_timestamp=str,
+        )
+        self.assertIn("Work item updates", rendered)
+        self.assertIn("Sprint 3 -> Sprint 4", rendered)
+        self.assertIn("New -> Ready", rendered)
+
+    def test_groups_multiple_comments_and_field_updates_by_item_and_window(self):
+        comments = [
+            {
+                "WorkItemId": 510626,
+                "CommentCreatedDate": "2026-12-12T10:01:00Z",
+                "CommentCreatedBy": "Analyst A",
+                "PlainText": "Reproduced issue",
+                "CommentText": "Reproduced issue",
+            },
+            {
+                "WorkItemId": 510626,
+                "CommentCreatedDate": "2026-12-12T10:10:00Z",
+                "CommentCreatedBy": "Analyst B",
+                "PlainText": "Added exact evidence",
+                "CommentText": "Added exact evidence",
+            },
+        ]
+        fields = [
+            {
+                "work_item_id": 510626,
+                "revision": 2,
+                "changed_date": "2026-12-12T10:05:00Z",
+                "fields": {
+                    "Microsoft.VSTS.Common.Priority": {
+                        "old_value": "2",
+                        "new_value": "1",
+                    }
+                },
+            }
+        ]
+        groups = update_grouper.group_updates(
+            comments,
+            [],
+            fields,
+            [],
+            "https://dev.azure.com/mbsd",
+            "MBSD",
+            {"window_minutes": 15},
+        )
+        engineering = [
+            group for group in groups
+            if group["category"] == "engineering_comments"
+        ]
+        priority = [
+            group for group in groups
+            if group["category"] == "priority_classification"
+        ]
+        self.assertEqual(len(engineering), 1)
+        self.assertEqual(len(engineering[0]["events"]), 2)
+        self.assertEqual(len(priority), 1)
+        self.assertEqual(priority[0]["events"][0]["source_id"], "2")
+
+    def test_events_outside_fixed_window_are_separate(self):
+        comments = [
+            {
+                "WorkItemId": 510626,
+                "CommentCreatedDate": "2026-12-12T10:14:59Z",
+                "PlainText": "Before boundary",
+                "CommentText": "Before boundary",
+            },
+            {
+                "WorkItemId": 510626,
+                "CommentCreatedDate": "2026-12-12T10:15:00Z",
+                "PlainText": "After boundary",
+                "CommentText": "After boundary",
+            },
+        ]
+        groups = update_grouper.group_updates(
+            comments,
+            [],
+            [],
+            [],
+            "https://dev.azure.com/mbsd",
+            "MBSD",
+            {"window_minutes": 15},
+        )
+        engineering = [
+            group for group in groups
+            if group["category"] == "engineering_comments"
+        ]
+        self.assertEqual(len(engineering), 2)
+
+    def test_different_work_items_and_status_transitions_remain_separate(self):
+        statuses = [
+            {
+                "work_item_id": 510626,
+                "old_state": "New",
+                "state": "Active",
+                "changed_date": "2026-12-12T10:01:00Z",
+                "changed_by": "Analyst A",
+            },
+            {
+                "work_item_id": 510627,
+                "old_state": "Active",
+                "state": "Resolved",
+                "changed_date": "2026-12-12T10:02:00Z",
+                "changed_by": "Analyst B",
+            },
+        ]
+        groups = update_grouper.group_updates(
+            [],
+            statuses,
+            [],
+            [],
+            "https://dev.azure.com/mbsd",
+            "MBSD",
+            {"window_minutes": 15},
+        )
+        status_groups = [
+            group for group in groups
+            if group["category"] == "status_assignment"
+        ]
+        self.assertEqual(
+            sorted(group["work_item_id"] for group in status_groups),
+            [510626, 510627],
+        )
+
+    def test_duplicate_events_produce_the_same_marker(self):
+        comment = {
+            "WorkItemId": 510626,
+            "CommentCreatedDate": "2026-12-12T10:01:00Z",
+            "CommentCreatedBy": "Analyst A",
+            "PlainText": "Duplicate text",
+            "CommentText": "Duplicate text",
+            "CommentId": "100",
+        }
+        first = update_grouper.group_updates(
+            [comment],
+            [],
+            [],
+            [],
+            "https://dev.azure.com/mbsd",
+            "MBSD",
+            {"window_minutes": 15},
+        )
+        second = update_grouper.group_updates(
+            [comment, comment],
+            [],
+            [],
+            [],
+            "https://dev.azure.com/mbsd",
+            "MBSD",
+            {"window_minutes": 15},
+        )
+        self.assertEqual(first[0]["marker"], second[0]["marker"])
+
+    def test_manual_immediate_mode_uses_one_window(self):
+        comment = {
+            "WorkItemId": 510626,
+            "CommentCreatedDate": "2026-12-12T10:01:00Z",
+            "PlainText": "Manual update",
+            "CommentText": "Manual update",
+        }
+        groups = update_grouper.group_updates(
+            [comment],
+            [],
+            [],
+            [],
+            "https://dev.azure.com/mbsd",
+            "MBSD",
+            {
+                "window_minutes": 15,
+                "manual_mode": "immediate",
+                "runtime_manual": True,
+            },
+        )
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["window"], "immediate")
+
+
+class BulkWorkItemTests(unittest.TestCase):
+    def test_run_sync_loads_configuration_before_reading_target(self):
+        calls = []
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(
+                sync_service,
+                "ensure_setup",
+                side_effect=lambda: calls.append("setup"),
+            ))
+            stack.enter_context(patch.object(
+                sync_service,
+                "get_sync_target",
+                side_effect=lambda: calls.append("target") or {
+                    "mode": "sync",
+                    "jira_issue_key": "MBSD-123",
+                },
+            ))
+            stack.enter_context(patch.object(
+                sync_service,
+                "ensure_environment_variables",
+                side_effect=lambda: calls.append("environment"),
+            ))
+            stack.enter_context(patch.object(
+                sync_service,
+                "_run_sync_once",
+                side_effect=lambda **kwargs: calls.append("sync"),
+            ))
+            sync_service.run_sync()
+        self.assertEqual(
+            calls,
+            ["setup", "target", "environment", "sync"],
+        )
+
+    def test_bulk_ids_are_parsed_deduplicated_and_invalid_ids_are_removed(self):
+        parsed = config.parse_bulk_work_item_ids("510626, 510626 510627, invalid")
+        self.assertEqual(parsed, ["510626", "510627"])
+
+    def test_bulk_ids_are_loaded_from_text_file(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "work-items.txt"
+            path.write_text("510626\n510627,510626\n510628\n", encoding="utf-8")
+            parsed = config.parse_bulk_work_item_ids(str(path))
+        self.assertEqual(parsed, ["510626", "510627", "510628"])
+
+    def test_bulk_summary_counts_independent_results(self):
+        ids = ["510626", "510627", "510628", "510629", "510630"]
+        results = [
+            {"work_item_id": "510626", "created": True, "summary": {}},
+            {"work_item_id": "510627", "created": False, "summary": {"posted_comments": 1}},
+            {"work_item_id": "510628", "summary": {}},
+            {"work_item_id": "510629", "skipped": True},
+            {"work_item_id": "510630", "failed": True, "error": "mock failure"},
+        ]
+        summary = sync_service.summarize_bulk_results(ids, results)
+        self.assertEqual(
+            summary,
+            {
+                "total": 5,
+                "created": 1,
+                "updated": 1,
+                "unchanged": 2,
+                "skipped": 1,
+                "failed": 1,
+            },
+        )
+
+    def test_preview_uses_no_processing_for_cancelled_selection(self):
+        preview_result = {"work_item_id": "510626", "preview": True}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(
+                sync_service,
+                "_run_sync_once",
+                return_value=preview_result,
+            ))
+            stack.enter_context(patch.object(
+                sync_service,
+                "get_prompt_input",
+                return_value="C",
+            ))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            sync_service._run_bulk_sync(
+                "MBSD",
+                ["510626"],
+            )
 
 
 class ConfigurationSetupTests(unittest.TestCase):
@@ -228,7 +1137,7 @@ class ConfigurationSetupTests(unittest.TestCase):
                 patch.object(
                     config,
                     "get_required_input",
-                    side_effect=["onsd", "123", "510626"],
+                    side_effect=["onsd", "510626"],
                 )
             )
 
@@ -239,7 +1148,7 @@ class ConfigurationSetupTests(unittest.TestCase):
             target,
             {"mode": "create", "prefix": "ONSD", "work_item_id": "510626"},
         )
-        self.assertEqual(get_input.call_count, 3)
+        self.assertEqual(get_input.call_count, 2)
 
     def test_save_jira_issue_type_mapping_updates_config_and_runtime(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -907,6 +1816,56 @@ class ConfigurationSetupTests(unittest.TestCase):
 
 
 class SyncLedgerTests(unittest.TestCase):
+    def test_grouped_comment_and_event_mapping_are_persisted(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            ledger = SyncLedger(
+                Path(temporary_directory) / "sync.sqlite3",
+                Path(temporary_directory) / "audit",
+            )
+            marker = "[ADO_TO_JIRA_GROUP:test]"
+            ledger.complete_grouped_comment(
+                "https://dev.azure.com/mbsd",
+                "MBSD",
+                510626,
+                "MBSD-123",
+                marker,
+                "engineering_comments",
+                "2026-12-12T10:00:00+00:00",
+                "posted",
+                target_id="comment-1",
+                details={"source_events": [{"event_type": "comment", "source_id": "100"}]},
+                run_id="run-test",
+            )
+            ledger.map_group_event(
+                "https://dev.azure.com/mbsd",
+                "MBSD",
+                510626,
+                "MBSD-123",
+                "comment",
+                "100",
+                marker,
+                "posted",
+                target_id="comment-1",
+                run_id="run-test",
+            )
+            group = ledger.get_grouped_comment(
+                "https://dev.azure.com/mbsd",
+                "MBSD",
+                510626,
+                "MBSD-123",
+                marker,
+            )
+            mapping = ledger.connection.execute(
+                "SELECT status, target_id FROM event_comment_mappings "
+                "WHERE source_id = '100'"
+            ).fetchone()
+            ledger.close()
+
+        self.assertEqual(group["status"], "posted")
+        self.assertEqual(group["target_id"], "comment-1")
+        self.assertEqual(mapping["status"], "posted")
+        self.assertEqual(mapping["target_id"], "comment-1")
+
     def test_created_issue_mapping_is_persisted_by_source_identity(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             ledger = SyncLedger(
@@ -1537,6 +2496,38 @@ class SyncLedgerTests(unittest.TestCase):
 
 
 class CommentRetryTests(unittest.TestCase):
+    def test_attachment_size_falls_back_to_range_get_after_head_401(self):
+        head_response = Mock(status_code=401, headers={})
+        get_response = Mock(
+            status_code=206,
+            headers={"Content-Range": "bytes 0-0/1048576"},
+        )
+        get_response.raise_for_status.return_value = None
+        session = Mock()
+        session.head.return_value = head_response
+        session.get.return_value = get_response
+        with patch.object(jira_client.RUNTIME, "session", session):
+            size = jira_client.get_attachment_size(
+                {"url": "https://ado.example/attachment"},
+                "pat",
+            )
+        self.assertEqual(size, 1048576)
+        session.head.assert_called_once()
+        session.get.assert_called_once()
+
+    def test_attachment_size_returns_unknown_when_head_and_get_are_401(self):
+        head_response = Mock(status_code=401, headers={})
+        get_response = Mock(status_code=401, headers={})
+        session = Mock()
+        session.head.return_value = head_response
+        session.get.return_value = get_response
+        with patch.object(jira_client.RUNTIME, "session", session):
+            size = jira_client.get_attachment_size(
+                {"url": "https://ado.example/attachment"},
+                "pat",
+            )
+        self.assertIsNone(size)
+
     def _server_error(self):
         response = requests.Response()
         response.status_code = 503

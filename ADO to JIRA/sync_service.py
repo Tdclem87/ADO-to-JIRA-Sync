@@ -11,6 +11,8 @@ from msrest.authentication import BasicAuthentication
 
 import ado_client
 import jira_client
+from queue_monitor import QueueMonitor
+from update_grouper import group_updates, render_group
 from config import (
     APP_VERSION,
     BASE_DIR,
@@ -21,6 +23,7 @@ from config import (
     get_required_environment_variable,
     print_error,
     save_jira_issue_type_mapping,
+    parse_bulk_work_item_ids,
     update_run_state,
 )
 from models import RUNTIME
@@ -42,6 +45,11 @@ from transforms import (
 
 LOGGER = RUNTIME.logger
 PREFLIGHT_TEXT_WARNING_CHARS = 30000
+
+
+def _ado_work_item_url(prefix, work_item_id):
+    organization_url = RUNTIME.config.ado_configs[prefix]["organization_url"].rstrip("/")
+    return f"{organization_url}/_workitems/edit/{work_item_id}"
 
 
 def _confirm_sync(jira_issue_key):
@@ -629,43 +637,80 @@ def _build_jira_issue_description(prefix, work_item_id, ado_fields):
     return {"type": "doc", "version": 1, "content": content}, "\n".join(preview_lines)
 
 
-def _create_or_reuse_jira_issue(prefix, work_item_id, jira_api_token):
+def _create_or_reuse_jira_issue(
+    prefix,
+    work_item_id,
+    jira_api_token,
+    preview_only=False,
+    approved=False,
+    ado_project=None,
+):
     prefix_config = RUNTIME.config.ado_configs[prefix]
     source_org = prefix_config["organization_url"]
     normalized_prefix = "".join(
         character.lower() for character in prefix if character.isalnum()
     )
     label = f"ado-{normalized_prefix}-{work_item_id}"
+    ado_project = ado_project or prefix
+    source_url = (
+        source_org.rstrip("/")
+        + f"/_workitems/edit/{work_item_id}"
+    )
 
     ledger_mapping = RUNTIME.ledger.get_created_issue(
         source_org, work_item_id, prefix
     )
-    existing_issues = jira_client.find_jira_issues_by_label(
-        prefix, label, jira_api_token
+    claim = RUNTIME.ledger.get_creation_claim(
+        source_org,
+        ado_project,
+        work_item_id,
+        prefix,
     )
-    if len(existing_issues) > 1:
-        raise RuntimeError(
-            f"Found multiple Jira issues with creation marker {label}: "
-            + ", ".join(existing_issues)
-        )
-    if existing_issues:
-        jira_issue_key = existing_issues[0]
-        if (
-            not ledger_mapping
-            or ledger_mapping["jira_issue_key"] != jira_issue_key
-        ):
-            RUNTIME.ledger.save_created_issue(
-                source_org, work_item_id, prefix, jira_issue_key, label
+    if isinstance(claim, dict) and claim.get("jira_issue_key"):
+        try:
+            jira_client.get_jira_issue_data(
+                claim["jira_issue_key"],
+                jira_api_token,
+                include_comments=False,
             )
-        _record_issue_creation_decision(
-            jira_issue_key,
-            prefix,
-            work_item_id,
-            "reused",
-            marker=label,
-        )
-        print(f"Found existing Jira issue {jira_issue_key}; reusing it.")
-        return jira_issue_key, True
+        except requests.HTTPError as error:
+            if getattr(error.response, "status_code", None) != 404:
+                raise
+        else:
+            if (
+                not ledger_mapping
+                or ledger_mapping["jira_issue_key"] == claim["jira_issue_key"]
+            ):
+                RUNTIME.ledger.save_created_issue(
+                    source_org,
+                    work_item_id,
+                    prefix,
+                    claim["jira_issue_key"],
+                    label,
+                )
+                RUNTIME.ledger.record_matching_decision(
+                    RUNTIME.run_id,
+                    source_org,
+                    ado_project,
+                    work_item_id,
+                    claim["jira_issue_key"],
+                    "existing_verified_mapping",
+                    source_url,
+                    candidates=[claim["jira_issue_key"]],
+                    details={"source": "creation_claim"},
+                )
+                if preview_only:
+                    print(
+                        f"Preview: reuse verified Jira issue "
+                        f"{claim['jira_issue_key']} for ADO {work_item_id}."
+                    )
+                else:
+                    print(
+                        f"Jira issue {claim['jira_issue_key']} reuses "
+                        f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}"
+                    )
+                return claim["jira_issue_key"], True
+
     if ledger_mapping:
         jira_issue_key = ledger_mapping["jira_issue_key"]
         try:
@@ -698,15 +743,166 @@ def _create_or_reuse_jira_issue(prefix, work_item_id, jira_api_token):
                 jira_issue_key,
                 work_item_id,
             )
-            _record_issue_creation_decision(
-                jira_issue_key,
-                prefix,
+            RUNTIME.ledger.record_matching_decision(
+                RUNTIME.run_id,
+                source_org,
+                ado_project,
                 work_item_id,
-                "reused",
-                marker=label,
-                source="ledger",
+                jira_issue_key,
+                "existing_verified_mapping",
+                source_url,
+                candidates=[jira_issue_key],
+                details={"source": "ledger"},
             )
+            if preview_only:
+                print(
+                    f"Preview: reuse ledger-mapped Jira issue {jira_issue_key} "
+                    f"for ADO {work_item_id}."
+                )
+            else:
+                print(
+                    f"Jira issue {jira_issue_key} reuses "
+                    f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}"
+                )
+            try:
+                marker_matches = jira_client.find_jira_issues_by_label(
+                    prefix,
+                    label,
+                    jira_api_token,
+                )
+            except requests.RequestException:
+                marker_matches = []
+            if len(marker_matches) > 1:
+                RUNTIME.ledger.record_matching_decision(
+                    RUNTIME.run_id,
+                    source_org,
+                    ado_project,
+                    work_item_id,
+                    jira_issue_key,
+                    "ambiguous_match",
+                    source_url,
+                    candidates=marker_matches,
+                )
+                return None, False
+            if marker_matches and jira_issue_key not in marker_matches:
+                RUNTIME.ledger.record_matching_decision(
+                    RUNTIME.run_id,
+                    source_org,
+                    ado_project,
+                    work_item_id,
+                    jira_issue_key,
+                    "ambiguous_match",
+                    source_url,
+                    candidates=[
+                        jira_issue_key,
+                        *marker_matches,
+                    ],
+                    details={"reason": "ledger/Jira mapping conflict"},
+                )
+                return None, False
             return jira_issue_key, True
+
+    try:
+        existing_issues = jira_client.find_jira_issues_by_label(
+                prefix,
+                label,
+                jira_api_token,
+        )
+        if not existing_issues and RUNTIME.session is not None:
+                existing_issues = jira_client.find_jira_issues_by_authoritative_reference(
+                    prefix,
+                    label,
+                    source_url,
+                    jira_api_token,
+                )
+    except requests.RequestException as error:
+        RUNTIME.ledger.record_matching_decision(
+                RUNTIME.run_id,
+                source_org,
+                ado_project,
+                work_item_id,
+                None,
+                "matching_failure",
+                source_url,
+                candidates=[],
+                details={"error": str(error)},
+        )
+        raise RuntimeError(
+                f"Could not verify an existing Jira ticket for ADO work item "
+                f"{work_item_id}: {error}"
+        ) from error
+
+    if len(existing_issues) > 1:
+        RUNTIME.ledger.record_matching_decision(
+                RUNTIME.run_id,
+                source_org,
+                ado_project,
+                work_item_id,
+                None,
+                "ambiguous_match",
+                source_url,
+                candidates=existing_issues,
+        )
+        if preview_only:
+                print(
+                    f"Preview: manual review required; multiple authoritative "
+                    f"Jira matches: {', '.join(existing_issues)}"
+                )
+        return None, False
+    if existing_issues:
+        jira_issue_key = existing_issues[0]
+        if ledger_mapping and ledger_mapping["jira_issue_key"] != jira_issue_key:
+            RUNTIME.ledger.record_matching_decision(
+                RUNTIME.run_id,
+                source_org,
+                ado_project,
+                work_item_id,
+                jira_issue_key,
+                "ambiguous_match",
+                source_url,
+                candidates=[
+                    ledger_mapping["jira_issue_key"],
+                    jira_issue_key,
+                ],
+                details={"reason": "ledger/Jira mapping conflict"},
+            )
+            if preview_only:
+                print(
+                    f"Preview: manual review required; ledger maps to "
+                    f"{ledger_mapping['jira_issue_key']} but authoritative "
+                    f"Jira search found {jira_issue_key}."
+                )
+            return None, False
+        RUNTIME.ledger.save_created_issue(
+            source_org,
+            work_item_id,
+            prefix,
+            jira_issue_key,
+            label,
+        )
+        RUNTIME.ledger.record_matching_decision(
+            RUNTIME.run_id,
+            source_org,
+            ado_project,
+            work_item_id,
+            jira_issue_key,
+            "existing_jira_discovery",
+            source_url,
+            candidates=[jira_issue_key],
+        )
+        if preview_only:
+            print(
+                f"Preview: reuse Jira issue {jira_issue_key} discovered "
+                f"through an authoritative ADO reference."
+            )
+        else:
+            print(
+                f"Found authoritative Jira issue {jira_issue_key}; reusing it."
+            )
+            print(
+                f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}"
+            )
+        return jira_issue_key, True
 
     _, _, ado_work_item = _get_ado_work_item(prefix, work_item_id)
     ado_fields = getattr(ado_work_item, "fields", {}) or {}
@@ -736,6 +932,101 @@ def _create_or_reuse_jira_issue(prefix, work_item_id, jira_api_token):
     print(f"Summary: {summary}")
     print(f"Description:\n{description_preview}")
     print(f"Duplicate-prevention label: {label}")
+    RUNTIME.ledger.record_matching_decision(
+        RUNTIME.run_id,
+        source_org,
+        ado_project,
+        work_item_id,
+        None,
+        "new_jira_required",
+        source_url,
+        candidates=[],
+    )
+    if preview_only:
+        print("Preview only: no Jira ticket or ADO/Jira updates were written.")
+        return "CREATION_PREVIEW", False
+    if approved:
+        RUNTIME.ledger.set_creation_claim(
+            source_org,
+            ado_project,
+            work_item_id,
+            prefix,
+            label,
+            "creating",
+            run_id=RUNTIME.run_id,
+        )
+        RUNTIME.ledger.set_creation_claim(
+            source_org,
+            ado_project,
+            work_item_id,
+            prefix,
+            label,
+            "creating",
+            run_id=RUNTIME.run_id,
+        )
+        jira_issue_key = _create_jira_issue_with_required_fields(
+            project_key=prefix,
+            issue_type_id=issue_type["id"],
+            summary=summary,
+            description=description,
+            label=label,
+            jira_api_token=jira_api_token,
+        )
+        try:
+            RUNTIME.ledger.save_verified_mapping(
+                source_org,
+                work_item_id,
+                prefix,
+                jira_issue_key,
+                label,
+            )
+        except Exception as ledger_error:
+            LOGGER.exception(
+                "Jira ticket %s was created but local ledger mapping failed.",
+                jira_issue_key,
+            )
+            RUNTIME.ledger.set_creation_claim(
+                source_org,
+                ado_project,
+                work_item_id,
+                prefix,
+                label,
+                "created_ledger_pending",
+                jira_issue_key=jira_issue_key,
+                run_id=RUNTIME.run_id,
+            )
+            raise RuntimeError(
+                f"Jira ticket {jira_issue_key} was created, but the local ledger "
+                f"mapping could not be saved: {ledger_error}"
+            ) from ledger_error
+        RUNTIME.ledger.set_creation_claim(
+            source_org,
+            ado_project,
+            work_item_id,
+            prefix,
+            label,
+            "created",
+            jira_issue_key=jira_issue_key,
+            run_id=RUNTIME.run_id,
+        )
+        _record_issue_creation_decision(
+            jira_issue_key,
+            prefix,
+            work_item_id,
+            "created",
+            marker=label,
+            issue_type=issue_type["name"],
+            summary=summary,
+        )
+        LOGGER.info(
+            "Created Jira issue %s for ADO work item %s.",
+            jira_issue_key,
+            work_item_id,
+        )
+        print(f"Created Jira issue {jira_issue_key}.")
+        print(f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}")
+        print(f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}")
+        return jira_issue_key, False
     if not _confirm_jira_issue_creation():
         update_run_state(
             "cancelled",
@@ -763,8 +1054,42 @@ def _create_or_reuse_jira_issue(prefix, work_item_id, jira_api_token):
         label=label,
         jira_api_token=jira_api_token,
     )
-    RUNTIME.ledger.save_created_issue(
-        source_org, work_item_id, prefix, jira_issue_key, label
+    try:
+        RUNTIME.ledger.save_verified_mapping(
+            source_org,
+            work_item_id,
+            prefix,
+            jira_issue_key,
+            label,
+        )
+    except Exception as ledger_error:
+        LOGGER.exception(
+            "Jira ticket %s was created but local ledger mapping failed.",
+            jira_issue_key,
+        )
+        RUNTIME.ledger.set_creation_claim(
+            source_org,
+            ado_project,
+            work_item_id,
+            prefix,
+            label,
+            "created_ledger_pending",
+            jira_issue_key=jira_issue_key,
+            run_id=RUNTIME.run_id,
+        )
+        raise RuntimeError(
+            f"Jira ticket {jira_issue_key} was created, but the local ledger "
+            f"mapping could not be saved: {ledger_error}"
+        ) from ledger_error
+    RUNTIME.ledger.set_creation_claim(
+        source_org,
+        ado_project,
+        work_item_id,
+        prefix,
+        label,
+        "created",
+        jira_issue_key=jira_issue_key,
+        run_id=RUNTIME.run_id,
     )
     _record_issue_creation_decision(
         jira_issue_key,
@@ -781,6 +1106,7 @@ def _create_or_reuse_jira_issue(prefix, work_item_id, jira_api_token):
         work_item_id,
     )
     print(f"Created Jira issue {jira_issue_key}.")
+    print(f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}")
     return jira_issue_key, False
 
 
@@ -801,15 +1127,340 @@ def write_comments_csv(comments):
         writer.writerows(comments)
 
 
-def run_sync():
+def _run_bulk_sync(prefix, work_item_ids):
+    print("\nBulk ADO work-item preview")
+    print(f"Submitted work items: {len(work_item_ids)}")
+    print(f"Work item IDs: {', '.join(work_item_ids)}")
+
+    preview_results = []
+    for work_item_id in work_item_ids:
+        target = {
+            "mode": "bulk_create",
+            "prefix": prefix,
+            "work_item_ids": [work_item_id],
+        }
+        print(f"\n[{len(preview_results) + 1}/{len(work_item_ids)}] Previewing ADO {work_item_id}")
+        try:
+            preview_results.append(
+                _run_sync_once(
+                    target_override=target,
+                    preview_only=True,
+                    approved=False,
+                )
+            )
+        except Exception as error:
+            preview_results.append(
+                {
+                    "work_item_id": work_item_id,
+                    "preview": True,
+                    "failed": True,
+                    "error": str(error),
+                }
+            )
+            LOGGER.exception("Bulk preview failed for ADO work item %s.", work_item_id)
+            print_error(f"Preview failed for ADO {work_item_id}: {error}")
+
+    while True:
+        action = get_prompt_input(
+            "Batch action - Preview again (P), approve all (A), "
+            "approve individually (I), or cancel (C): "
+        ).strip().upper()
+        if action in {"P", "A", "I", "C"}:
+            break
+        print_error("Choose P, A, I, or C.")
+
+    if action in {"P", "C"}:
+        print("Bulk synchronization cancelled; no Jira writes were performed.")
+        update_run_state(
+            "cancelled",
+            reason="User cancelled bulk preview.",
+            work_item_ids=work_item_ids,
+        )
+        if action == "P":
+            return
+        return
+
+    approved_ids = set(work_item_ids)
+    if action == "I":
+        approved_ids = set()
+        print("\nSelect work items individually:")
+        for work_item_id in work_item_ids:
+            response = get_prompt_input(
+                f"Approve ADO work item {work_item_id}? (yes/no): "
+            ).strip().lower()
+            if response in {"y", "yes"}:
+                approved_ids.add(work_item_id)
+
+    results = []
+    for index, work_item_id in enumerate(work_item_ids, start=1):
+        if work_item_id not in approved_ids:
+            results.append(
+                {
+                    "work_item_id": work_item_id,
+                    "skipped": True,
+                }
+            )
+            print(f"[{index}/{len(work_item_ids)}] Skipped ADO {work_item_id}.")
+            continue
+
+        print(f"[{index}/{len(work_item_ids)}] Processing ADO {work_item_id}")
+        target = {
+            "mode": "bulk_create",
+            "prefix": prefix,
+            "work_item_ids": [work_item_id],
+        }
+        try:
+            result = _run_sync_once(
+                target_override=target,
+                preview_only=False,
+                approved=True,
+            )
+            result["skipped"] = result.get("cancelled", False)
+            results.append(result)
+        except Exception as error:
+            results.append(
+                {
+                    "work_item_id": work_item_id,
+                    "failed": True,
+                    "error": str(error),
+                }
+            )
+            LOGGER.exception("Bulk synchronization failed for ADO work item %s.", work_item_id)
+            print_error(f"Failed ADO work item {work_item_id}: {error}")
+
+    summary = summarize_bulk_results(work_item_ids, results)
+    print("\nBulk synchronization summary")
+    print(f"Total work items submitted: {summary['total']}")
+    print(f"Successfully created Jira tickets: {summary['created']}")
+    print(f"Successfully updated Jira tickets: {summary['updated']}")
+    print(f"Unchanged work items: {summary['unchanged']}")
+    print(f"Skipped work items: {summary['skipped']}")
+    print(f"Failed work items: {summary['failed']}")
+    for work_item_id in work_item_ids:
+        print(
+            f"ADO work item {work_item_id}: "
+            f"{_ado_work_item_url(prefix, work_item_id)}"
+        )
+
+    run_id = RUNTIME.run_id
+    for work_item_id in work_item_ids:
+        result = next(
+            (item for item in results if item.get("work_item_id") == work_item_id),
+            {"failed": True, "error": "No result recorded"},
+        )
+        decision = "failed" if result.get("failed") else (
+            "skipped" if result.get("skipped") else "completed"
+        )
+        RUNTIME.ledger.record_decision(
+            run_id=run_id,
+            jira_issue_key=result.get("jira_issue_key") or "CREATION_PENDING",
+            source_org=RUNTIME.config.ado_configs[prefix]["organization_url"],
+            work_item_id=work_item_id,
+            event_type="bulk_item",
+            source_id=work_item_id,
+            decision=decision,
+            details={
+                "created": bool(result.get("created")),
+                "error": result.get("error"),
+                "summary": result.get("summary", {}),
+            },
+        )
+    update_run_state("bulk_completed", **summary)
+
+
+def _run_queue_review():
+    queue_config = RUNTIME.config.queue_monitor
+    if not queue_config.get("enabled", False):
+        print("The ADO support queue monitor is disabled.")
+        print(
+            "Enable it under Main Menu > Settings & Configuration "
+            "> Enable/Disable Support Queue Discovery."
+        )
+        print("At least one configured rule is required for discovery.")
+        return
+    active_rules = [
+        rule for rule in queue_config.get("rules", [])
+        if isinstance(rule, dict) and rule.get("enabled", True)
+    ]
+    if not active_rules:
+        print("No active support queue rules exist.")
+        print(
+            "Use Settings & Configuration > Add Support Queue Rule "
+            "to build a rule."
+        )
+        return
+
+    credentials = []
+    required_prefixes = set()
+    for rule in queue_config.get("rules", []):
+        if not isinstance(rule, dict) or not rule.get("enabled", True):
+            continue
+        prefixes = rule.get("organization_prefixes")
+        if prefixes is None:
+            prefixes = [rule.get("organization_prefix")]
+        if isinstance(prefixes, str):
+            prefixes = [prefixes]
+        required_prefixes.update(
+            item for item in (prefixes or []) if item
+        )
+    if not required_prefixes:
+        required_prefixes.update(RUNTIME.config.ado_configs)
+    for prefix in required_prefixes:
+        configured_prefix = next(
+            (
+                item
+                for item in RUNTIME.config.ado_configs
+                if item.casefold() == str(prefix).casefold()
+            ),
+            None,
+        )
+        if configured_prefix is None:
+            continue
+        name = f"AZDO_{prefix.upper()}_PAT"
+        if not os.environ.get(name):
+            credentials.append(name)
+    if credentials:
+        raise RuntimeError(
+            "Queue discovery requires Azure DevOps credentials: "
+            + ", ".join(credentials)
+        )
+
+    monitor = QueueMonitor(
+        ledger=RUNTIME.ledger,
+        checkpoint_path=BASE_DIR / queue_config.get(
+            "checkpoint_path",
+            "queue_checkpoints.json",
+        ),
+    )
+    result = monitor.discover(
+        RUNTIME.config.ado_configs,
+        queue_config,
+    )
+    candidates = result["candidates"]
+
+    print("\nADO support queue discovery")
+    print(f"Discovered candidates: {len(candidates)}")
+    for candidate in candidates:
+        print(
+            f"- {candidate['organization_prefix']}/{candidate['project']} "
+            f"{candidate['work_item_id']} - {candidate['title']}"
+        )
+        print(
+            f"  State: {candidate['state']}; Assigned: "
+            f"{candidate['assigned_user'] or 'Unassigned'}"
+        )
+        print(
+            f"  Tags: {', '.join(candidate['tags']) or 'None'}; "
+            f"Modified: {candidate['last_modified']}"
+        )
+        print(
+            f"  Reasons: {', '.join(candidate['discovery_reason']) or 'none'}"
+        )
+
+    for error in result["errors"]:
+        print_error(f"- Discovery error: {error}")
+    if not candidates:
+        update_run_state("queue_reviewed", discovered_count=0)
+        return
+
+    action = get_prompt_input(
+        "Queue action - process all (A), select IDs (S), or leave review only (N): "
+    ).strip().upper()
+    if action not in {"A", "S", "N"}:
+        print_error("No candidates were sent to bulk processing.")
+        update_run_state("queue_reviewed", discovered_count=len(candidates))
+        return
+    if action == "N":
+        update_run_state("queue_reviewed", discovered_count=len(candidates))
+        print("Candidates remain review-only; no Jira writes were performed.")
+        return
+
+    if action == "S":
+        requested = get_prompt_input(
+            "Enter work-item IDs to process, separated by commas: "
+        )
+        selected_ids = set(parse_bulk_work_item_ids(requested))
+        selected = [
+            candidate
+            for candidate in candidates
+            if str(candidate["work_item_id"]) in selected_ids
+        ]
+    else:
+        selected = candidates
+
+    grouped = {}
+    for candidate in selected:
+        prefix = candidate["organization_prefix"]
+        grouped.setdefault(prefix, []).append(str(candidate["work_item_id"]))
+    for prefix, work_item_ids in grouped.items():
+        print(f"\nStarting bulk preview for organization prefix {prefix}.")
+        _run_bulk_sync(prefix, work_item_ids)
+    update_run_state(
+        "queue_reviewed",
+        discovered_count=len(candidates),
+        selected_count=sum(len(ids) for ids in grouped.values()),
+    )
+
+
+def summarize_bulk_results(work_item_ids, results):
+    summary = {
+        "total": len(work_item_ids),
+        "created": 0,
+        "updated": 0,
+        "unchanged": 0,
+        "skipped": 0,
+        "failed": 0,
+    }
+    for result in results:
+        if result.get("failed"):
+            summary["failed"] += 1
+        elif result.get("skipped"):
+            summary["skipped"] += 1
+        else:
+            if result.get("created"):
+                summary["created"] += 1
+            run_summary = result.get("summary", {})
+            changed = any(
+                run_summary.get(name, 0) > 0
+                for name in (
+                    "posted_comments",
+                    "posted_status_comments",
+                    "posted_field_update_comments",
+                    "uploaded_attachments",
+                    "reconciled_attachments",
+                    "linked_attachments",
+                )
+            )
+            if changed:
+                summary["updated"] += 1
+            else:
+                duplicate_or_existing = (
+                    run_summary.get("skipped_duplicates", 0) > 0
+                    or run_summary.get("skipped_status_updates", 0) > 0
+                    or run_summary.get("skipped_field_revisions", 0) > 0
+                )
+                if duplicate_or_existing:
+                    summary["unchanged"] += 1
+                else:
+                    summary["unchanged"] += 1
+    return summary
+
+
+def _run_sync_once(target_override=None, preview_only=False, approved=False, unattended=False):
     LOGGER.info("Sync session started (version %s).", APP_VERSION)
-    ensure_setup()
-    ensure_environment_variables()
-    target = get_sync_target()
-    creating_issue = target["mode"] == "create"
+    if not unattended:
+        ensure_setup()
+        ensure_environment_variables()
+    created_issue = False
+    target = target_override or get_sync_target()
+    creating_issue = target["mode"] in {"create", "bulk_create"}
     if creating_issue:
         jira_prefix = target["prefix"]
-        work_item_inputs = [target["work_item_id"]]
+        work_item_inputs = [
+            target["work_item_id"]
+            if "work_item_id" in target
+            else target["work_item_ids"][0]
+        ]
         update_run_state(
             "running",
             jira_issue_key="CREATION_PENDING",
@@ -839,7 +1490,8 @@ def run_sync():
         work_item_inputs = None
         update_run_state("running", jira_issue_key=jira_issue_key)
 
-    ensure_environment_variables()
+    if not unattended:
+        ensure_environment_variables()
     required_credentials = ["JIRA_API_TOKEN", f"AZDO_{jira_prefix.upper()}_PAT"]
     missing_credentials = [
         name for name in required_credentials if not os.environ.get(name)
@@ -853,13 +1505,33 @@ def run_sync():
     LOGGER.info("Validated Jira project prefix %s.", jira_prefix)
 
     if creating_issue:
-        jira_issue_key, _ = _create_or_reuse_jira_issue(
-            jira_prefix,
-            target["work_item_id"],
-            jira_api_token,
+        work_item_id = (
+            target["work_item_id"]
+            if "work_item_id" in target
+            else target["work_item_ids"][0]
         )
+        jira_issue_key, reused_issue = _create_or_reuse_jira_issue(
+            jira_prefix,
+            work_item_id,
+            jira_api_token,
+            preview_only=preview_only,
+            approved=approved,
+        )
+        if preview_only:
+            return {
+                "jira_issue_key": None,
+                "work_item_id": work_item_id,
+                "preview": True,
+                "created": False,
+            }
         if jira_issue_key is None:
-            return
+            return {
+                "jira_issue_key": None,
+                "work_item_id": work_item_id,
+                "cancelled": True,
+                "created": False,
+            }
+        created_issue = not reused_issue
         update_run_state(
             "running",
             jira_issue_key=jira_issue_key,
@@ -1155,6 +1827,23 @@ def run_sync():
         work_item["prefix"]: work_item["organization_url"]
         for work_item in work_items
     }
+    grouping_config = dict(RUNTIME.config.update_grouping or {})
+    grouping_enabled = bool(grouping_config.get("enabled", False))
+    grouping_config["runtime_manual"] = (
+        target.get("mode") in {"create", "sync"}
+        and grouping_config.get("manual_mode", "immediate") == "immediate"
+    )
+    update_groups = []
+    if grouping_enabled:
+        update_groups = group_updates(
+            comments,
+            work_item_statuses,
+            work_item_field_updates,
+            list(unique_attachments.values()),
+            source_org=config["organization_url"],
+            project=jira_prefix,
+            config=grouping_config,
+        )
     comment_attachment_count = 0
     for comment in comments:
         comment_attachments = get_comment_attachment_urls(
@@ -1379,6 +2068,11 @@ def run_sync():
                     f"{PREFLIGHT_TEXT_WARNING_CHARS} characters. It will not be "
                     "truncated; Jira may reject the full value."
                 )
+    if grouping_enabled:
+        print("\nGrouped Jira comment preview")
+        print(f"Proposed grouped comments: {len(update_groups)}")
+        for group in update_groups:
+            print("\n" + render_group(group, format_timestamp=format_ado_timestamp))
     if oversized_attachments:
         limit_mb = RUNTIME.config.max_attachment_bytes // (1024 * 1024)
         print(
@@ -1400,7 +2094,7 @@ def run_sync():
             f"source {attachment['url']}"
         )
 
-    if not _confirm_sync(jira_issue_key):
+    if not approved and not _confirm_sync(jira_issue_key):
         update_run_state("cancelled", reason="User declined Jira posting.")
         _record_decision(jira_issue_key, "preflight", "cancelled", details=preflight)
         if creating_issue:
@@ -1579,9 +2273,166 @@ def run_sync():
                 source_id=attachment["url"],
             )
 
+    grouped_posted_count = 0
+    grouped_skipped_count = 0
+    if grouping_enabled:
+        for group in update_groups:
+            if group["category"] == "attachments":
+                continue
+
+            marker = group["marker"]
+            mapping_status = "pending"
+            mapping_target = None
+            event = RUNTIME.ledger.get_grouped_comment(
+                group["source_org"],
+                group["project"],
+                group["work_item_id"],
+                jira_issue_key,
+                marker,
+            )
+            if event and event["status"] in {"posted", "reconciled", "existing"}:
+                target_id = event.get("target_id")
+                if target_id:
+                    try:
+                        _, _, existing_comments = jira_client.get_jira_issue_data(
+                            jira_issue_key,
+                            jira_api_token,
+                        )
+                        existing = _find_jira_comment(
+                            existing_comments,
+                            marker=marker,
+                        )
+                        if existing:
+                            target_id = existing.get("id") or target_id
+                        else:
+                            event = None
+                    except requests.RequestException:
+                        event = None
+            else:
+                event = None
+
+            if event:
+                grouped_skipped_count += 1
+                mapping_status = "existing"
+                mapping_target = event.get("target_id")
+                RUNTIME.ledger.complete_grouped_comment(
+                    group["source_org"],
+                    group["project"],
+                    group["work_item_id"],
+                    jira_issue_key,
+                    marker,
+                    group["category"],
+                    group["window"],
+                    "existing",
+                    target_id=event.get("target_id"),
+                    details={"source_events": group["events"]},
+                    run_id=RUNTIME.run_id,
+                )
+            else:
+                attachment_links = []
+                for payload in group["payloads"]:
+                    if "CommentText" not in payload:
+                        continue
+                    comment_attachments = get_comment_attachment_urls(
+                        payload["CommentText"],
+                        organization_urls_by_prefix[payload["ADO"]],
+                    )
+                    attachment_links.extend(
+                        uploaded_by_url[item["url"]]
+                        for item in comment_attachments
+                        if item["url"] in uploaded_by_url
+                    )
+                    attachment_links.extend(
+                        fallback_links[item["url"]]
+                        for item in comment_attachments
+                        if item["url"] in fallback_links
+                    )
+
+                body = render_group(group, format_timestamp=format_ado_timestamp)
+                try:
+                    target_comment, outcome = _post_or_reconcile_comment(
+                        jira_issue_key,
+                        "Azure DevOps grouped update",
+                        body,
+                        attachment_links,
+                        jira_api_token,
+                        marker,
+                        legacy_text=None,
+                    )
+                    target_id = target_comment.get("id") if target_comment else None
+                    mapping_status = "reconciled" if outcome == "reconciled" else "posted"
+                    mapping_target = target_id
+                    RUNTIME.ledger.complete_grouped_comment(
+                        group["source_org"],
+                        group["project"],
+                        group["work_item_id"],
+                        jira_issue_key,
+                        marker,
+                        group["category"],
+                        group["window"],
+                        "reconciled" if outcome == "reconciled" else "posted",
+                        target_id=target_id,
+                        details={"source_events": group["events"]},
+                        run_id=RUNTIME.run_id,
+                    )
+                    grouped_posted_count += 1
+                    LOGGER.info(
+                        "%s grouped %s update for ADO work item %s.",
+                        outcome.capitalize(),
+                        group["category"],
+                        group["work_item_id"],
+                    )
+                except Exception as error:
+                    mapping_status = "failed"
+                    RUNTIME.ledger.complete_grouped_comment(
+                        group["source_org"],
+                        group["project"],
+                        group["work_item_id"],
+                        jira_issue_key,
+                        marker,
+                        group["category"],
+                        group["window"],
+                        "failed",
+                        details={
+                            "source_events": group["events"],
+                            "error": str(error),
+                        },
+                        run_id=RUNTIME.run_id,
+                    )
+                    _record_failure(
+                        failures,
+                        f"Grouped update for ADO work item "
+                        f"{group['work_item_id']}: {error}",
+                        jira_issue_key,
+                        "grouped_update",
+                        source_org=group["source_org"],
+                        work_item_id=group["work_item_id"],
+                        source_id=marker,
+                    )
+
+            for event_source in group["events"]:
+                RUNTIME.ledger.map_group_event(
+                    group["source_org"],
+                    group["project"],
+                    group["work_item_id"],
+                    jira_issue_key,
+                    event_source["event_type"],
+                    event_source["source_id"],
+                    marker,
+                    mapping_status,
+                    target_id=mapping_target,
+                    details={
+                        "timestamp": event_source["timestamp"],
+                        "category": group["category"],
+                    },
+                    run_id=RUNTIME.run_id,
+                )
+
     posted_count = 0
     skipped_count = 0
     for comment in comments:
+        if grouping_enabled:
+            continue
         source_org = organization_urls_by_prefix[comment["ADO"]]
         source_id = _comment_source_id(comment)
         marker = _event_marker(
@@ -1746,6 +2597,8 @@ def run_sync():
     status_skipped_count = 0
     seen_status_markers = set()
     for work_item_status in _latest_state_updates(work_item_statuses):
+        if grouping_enabled:
+            continue
         source_org = work_item_by_id[work_item_status["work_item_id"]]["organization_url"]
         changed_date = work_item_status["changed_date"]
         source_id = f"{work_item_status['state']}:{changed_date}"
@@ -1886,6 +2739,8 @@ def run_sync():
     field_update_posted_count = 0
     seen_field_update_markers = set()
     for field_update in work_item_field_updates:
+        if grouping_enabled:
+            continue
         source_org = work_item_by_id[field_update["work_item_id"]]["organization_url"]
         source_id = str(field_update["revision"])
         legacy_marker = (
@@ -2110,6 +2965,11 @@ def run_sync():
     print("\nSync summary")
     print(f"Run ID: {RUNTIME.run_id}")
     print(f"Jira issue: {jira_issue_key}")
+    for work_item_input in work_item_inputs or []:
+        print(
+            f"ADO work item {work_item_input}: "
+            f"{_ado_work_item_url(jira_prefix, work_item_input)}"
+        )
     print(f"Comments posted or reconciled: {posted_count}")
     print(f"Comments skipped as duplicates: {skipped_count}")
     print(f"State updates posted: {status_posted_count}")
@@ -2119,6 +2979,9 @@ def run_sync():
     print(f"Attachments uploaded: {uploaded_attachment_count}")
     print(f"Attachments reconciled after retry: {reconciled_attachment_count}")
     print(f"Attachments linked as fallbacks: {linked_attachment_count}")
+    if grouping_enabled:
+        print(f"Grouped Jira comments posted: {grouped_posted_count}")
+        print(f"Grouped Jira comments skipped as duplicates: {grouped_skipped_count}")
     if failures:
         print_error(f"Failures: {len(failures)}")
     else:
@@ -2135,6 +2998,8 @@ def run_sync():
         "reconciled_attachments": reconciled_attachment_count,
         "linked_attachments": linked_attachment_count,
         "skipped_duplicates": skipped_count,
+        "grouped_comments_posted": grouped_posted_count if grouping_enabled else 0,
+        "grouped_comments_skipped": grouped_skipped_count if grouping_enabled else 0,
         "failures": failures,
         "failure_details": failures,
         "failure_count": len(failures),
@@ -2152,3 +3017,126 @@ def run_sync():
     if failures:
         for failure in failures:
             LOGGER.error("Failure: %s", failure)
+    return {
+        "jira_issue_key": jira_issue_key,
+        "work_item_id": (
+            work_item_inputs[0] if work_item_inputs else None
+        ),
+        "created": created_issue,
+        "summary": run_summary,
+    }
+
+
+def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
+    queue_config = RUNTIME.config.queue_monitor
+    if not queue_config.get("enabled", False):
+        raise RuntimeError("Queue monitoring is disabled in configuration.")
+    active_rules = [
+        rule for rule in queue_config.get("rules", [])
+        if isinstance(rule, dict) and rule.get("enabled", True)
+    ]
+    if not active_rules:
+        raise RuntimeError("Queue monitoring has no active rules.")
+
+    monitor = QueueMonitor(
+        ledger=RUNTIME.ledger,
+        checkpoint_path=RUNTIME.config.config_path.parent
+        / queue_config.get("checkpoint_path", "queue_checkpoints.json"),
+    )
+    result = monitor.discover(
+        RUNTIME.config.ado_configs,
+        queue_config,
+    )
+    if result["errors"]:
+        for error in result["errors"]:
+            LOGGER.error("Queue discovery error: %s", error)
+        raise RuntimeError(
+            "Queue discovery completed with "
+            f"{len(result['errors'])} error(s)."
+        )
+
+    candidates = result["candidates"]
+    print(
+        f"Unattended discovery found {len(candidates)} candidate(s); "
+        f"Jira writes {'enabled' if allow_jira_writes else 'disabled'}."
+    )
+    if preview_only or not allow_jira_writes:
+        for candidate in candidates:
+            print(
+                f"- {candidate['organization_prefix']}/{candidate['project']} "
+                f"{candidate['work_item_id']} - {candidate['title']} "
+                f"({', '.join(candidate['discovery_reason'])})"
+            )
+        return {
+            "mode": "preview",
+            "candidates": candidates,
+            "processed": 0,
+            "failed": 0,
+        }
+
+    jira_token = get_required_environment_variable("JIRA_API_TOKEN")
+    processed = 0
+    failed = 0
+    for candidate in candidates:
+        prefix = candidate["organization_prefix"]
+        work_item_id = str(candidate["work_item_id"])
+        pat_name = f"AZDO_{prefix.upper()}_PAT"
+        if not os.environ.get(pat_name):
+            failed += 1
+            LOGGER.error(
+                "Missing credential %s for unattended ADO item %s.",
+                pat_name,
+                work_item_id,
+            )
+            continue
+        print(
+            f"Processing {prefix}/{candidate['project']} "
+            f"{work_item_id}"
+        )
+        try:
+            _run_sync_once(
+                target_override={
+                    "mode": "bulk_create",
+                    "prefix": prefix,
+                    "work_item_ids": [work_item_id],
+                },
+                preview_only=False,
+                approved=True,
+                unattended=True,
+            )
+            processed += 1
+        except Exception as error:
+            failed += 1
+            LOGGER.exception(
+                "Unattended processing failed for ADO work item %s.",
+                work_item_id,
+            )
+            RUNTIME.ledger.record_decision(
+                run_id=RUNTIME.run_id,
+                jira_issue_key="CREATION_PENDING",
+                source_org=RUNTIME.config.ado_configs[prefix]["organization_url"],
+                work_item_id=work_item_id,
+                event_type="unattended_item",
+                source_id=work_item_id,
+                decision="failed",
+                details={"error": str(error)},
+            )
+    return {
+        "mode": "automated",
+        "candidates": candidates,
+        "processed": processed,
+        "failed": failed,
+    }
+
+
+def run_sync(target_override=None):
+    ensure_setup()
+    target = target_override or get_sync_target()
+    if target["mode"] == "queue_review":
+        _run_queue_review()
+        return
+    ensure_environment_variables()
+    if target["mode"] == "bulk_create":
+        _run_bulk_sync(target["prefix"], target["work_item_ids"])
+        return
+    _run_sync_once(target_override=target)

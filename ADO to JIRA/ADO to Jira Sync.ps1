@@ -49,16 +49,8 @@ if ($installedRequirementsHash -ne $requirementsHash) {
     [System.IO.File]::WriteAllText($dependencyMarkerPath, $requirementsHash)
 }
 
-while ($true) {
-    Write-Host ""
-    Write-Host "===== Azure DevOps to Jira Sync =====" -ForegroundColor Green
-    Write-Host "Starting a new run with $scriptName..."
-    Write-Host "Using Python: $pythonPath"
-    Write-Host ""
-
-    & $pythonPath $scriptName
-
-    Write-Host ""
-    Write-Host "Run completed."
-    Write-Host "Restarting from the first prompt..."
-}
+Write-Host ""
+Write-Host "===== Azure DevOps to Jira Sync =====" -ForegroundColor Green
+Write-Host "Using Python: $pythonPath"
+Write-Host ""
+& $pythonPath $scriptName

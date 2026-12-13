@@ -1,69 +1,206 @@
+import argparse
+import logging
+import sys
+from datetime import datetime, timezone
+
 from config import (
     AUDIT_DIR,
     LEDGER_PATH,
     configure_logging,
-    print_error,
+    ensure_setup,
+    load_configuration,
+    set_config_path,
     update_run_state,
 )
 from models import RUNTIME
 from network import create_http_session
 from sync_ledger import SyncLedger
-from sync_service import run_sync
+from sync_service import run_sync, run_unattended_monitor
+from menu import run_main_menu
+from run_lock import ExecutionLock
 
 
-def main():
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="ADO-to-JIRA-Sync",
+    )
+    parser.add_argument(
+        "--preview-only",
+        action="store_true",
+        help="Discover candidates without Jira writes.",
+    )
+    parser.add_argument(
+        "--automated",
+        action="store_true",
+        help="Run unattended discovery and configured processing.",
+    )
+    parser.add_argument(
+        "--allow-jira-writes",
+        action="store_true",
+        help="Permit unattended Jira writes; also requires configuration.",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to an alternate config.json.",
+    )
+    verbosity = parser.add_mutually_exclusive_group()
+    verbosity.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable debug logging.",
+    )
+    verbosity.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Show only warnings and errors.",
+    )
+    return parser
+
+
+def _run_unattended(args):
+    if RUNTIME.session is None:
+        RUNTIME.session = create_http_session()
+    load_configuration()
+    if args.verbose:
+        RUNTIME.logger.setLevel(logging.DEBUG)
+    elif args.quiet:
+        RUNTIME.logger.setLevel(logging.WARNING)
+
+    unattended_config = RUNTIME.config.unattended
+    configured_writes = bool(
+        unattended_config.get("allow_jira_writes", False)
+    )
+    preview_only = args.preview_only or not args.automated
+    allow_writes = (
+        args.automated
+        and args.allow_jira_writes
+        and configured_writes
+    )
+    if args.automated and args.allow_jira_writes and not configured_writes:
+        raise RuntimeError(
+            "Unattended Jira writes require "
+            "'unattended.allow_jira_writes: true' in config.json."
+        )
+    if not preview_only and not allow_writes:
+        preview_only = True
+
+    result = run_unattended_monitor(
+        preview_only=preview_only,
+        allow_jira_writes=allow_writes,
+    )
+    update_run_state(
+        "completed",
+        completed_at=datetime.now(timezone.utc).isoformat(),
+        unattended_mode=True,
+        preview_only=preview_only,
+        jira_writes=allow_writes,
+        unattended_result=result,
+    )
+    RUNTIME.ledger.record_decision(
+        run_id=RUNTIME.run_id,
+        jira_issue_key="UNATTENDED",
+        event_type="run",
+        decision="completed",
+        details={
+            "preview_only": preview_only,
+            "jira_writes": allow_writes,
+            "started_at": RUNTIME.run_state.get("started_at"),
+            "completed_at": RUNTIME.run_state.get("completed_at"),
+            "result": result,
+        },
+    )
+    return 0
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.config:
+        set_config_path(args.config)
+
     if RUNTIME.session is None:
         RUNTIME.session = create_http_session()
     RUNTIME.ledger = SyncLedger(LEDGER_PATH, AUDIT_DIR)
+    configure_logging()
+    started_at = datetime.now(timezone.utc).isoformat()
+    update_run_state(
+        "running",
+        started_at=started_at,
+        unattended_mode=bool(args.preview_only or args.automated),
+    )
+
+    lock = None
+    exit_code = 0
     try:
-        configure_logging()
-        update_run_state("running")
-        run_sync()
-    except Exception as error:
-        configure_logging()
-        failure_details = list(RUNTIME.run_state.get("failure_details", []))
-        if not failure_details:
-            failure_details.append(str(error))
-        jira_issue_key = RUNTIME.run_state.get("jira_issue_key") or "UNKNOWN"
-        partial_summary = RUNTIME.ledger.summarize_run(RUNTIME.run_id)
+        if args.preview_only or args.automated:
+            load_configuration()
+            stale_seconds = int(
+                RUNTIME.config.unattended.get("lock_stale_seconds", 86400)
+            )
+            lock = ExecutionLock(
+                LEDGER_PATH.with_name("ado_to_jira_sync.lock"),
+                stale_seconds=stale_seconds,
+            )
+            if lock.acquire() is None:
+                print(
+                    "Another ADO-to-JIRA-Sync unattended run is active.",
+                    file=sys.stderr,
+                )
+                return 2
+            _run_unattended_locked(args)
+        else:
+            ensure_setup()
+            run_main_menu(run_sync)
+    except KeyboardInterrupt:
+        update_run_state(
+            "interrupted",
+            interrupted_at=datetime.now(timezone.utc).isoformat(),
+            error="Keyboard interrupt",
+        )
         RUNTIME.ledger.record_decision(
             run_id=RUNTIME.run_id,
-            jira_issue_key=jira_issue_key,
+            jira_issue_key="INTERRUPTED",
+            event_type="run",
+            decision="interrupted",
+            details={"started_at": started_at},
+        )
+        print("\nRun interrupted.", file=sys.stderr)
+        exit_code = 130
+    except Exception as error:
+        details = [str(error)]
+        RUNTIME.ledger.record_decision(
+            run_id=RUNTIME.run_id,
+            jira_issue_key="FAILED",
             event_type="run",
             decision="failed",
             details={
                 "error": str(error),
-                "failure_details": failure_details,
-                "failure_count": len(failure_details),
-                **partial_summary,
+                "failure_details": details,
+                "started_at": started_at,
+                "completed_at": datetime.now(timezone.utc).isoformat(),
             },
         )
         update_run_state(
             "failed",
             error=str(error),
-            failure_details=failure_details,
-            failure_count=len(failure_details),
-            **partial_summary,
+            completed_at=datetime.now(timezone.utc).isoformat(),
+            failure_details=details,
         )
-        RUNTIME.logger.exception("Run stopped with error: %s", error)
-        print_error("\nSync stopped with failure(s):")
-        print_error(f"Failures: {len(failure_details)}")
-        for name, count in partial_summary.items():
-            label = name.replace("_", " ").capitalize()
-            if name in {"failures", "failure_count"}:
-                print_error(f"{label}: {count}")
-            else:
-                print(f"{label}: {count}")
-        for failure in failure_details:
-            print_error(f"- {failure}")
+        RUNTIME.logger.exception("Unattended or CLI run failed: %s", error)
+        print(f"Error: {error}", file=sys.stderr)
+        exit_code = 1
     finally:
+        if lock is not None:
+            lock.release()
         try:
             audit_path = RUNTIME.ledger.export_run(RUNTIME.run_id)
             RUNTIME.logger.info("Audit export written to %s.", audit_path)
         except Exception:
             RUNTIME.logger.exception("Could not export the sync audit record.")
         RUNTIME.ledger.close()
+    return exit_code
 
 
-if __name__ == "__main__":
-    main()
+def _run_unattended_locked(args):
+    _run_unattended(args)

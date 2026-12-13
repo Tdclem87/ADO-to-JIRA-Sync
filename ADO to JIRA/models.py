@@ -16,6 +16,9 @@ class AppConfig:
     state_path: Path
     app_version: str
     failure_mode: str
+    queue_monitor: dict[str, Any] = field(default_factory=dict)
+    update_grouping: dict[str, Any] = field(default_factory=dict)
+    unattended: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

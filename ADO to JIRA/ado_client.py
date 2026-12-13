@@ -1,5 +1,30 @@
 from models import RUNTIME
 from transforms import format_ado_field_value
+from network import call_with_retry
+
+
+def list_ado_projects(organization_url, pat):
+    response = call_with_retry(
+        RUNTIME.session.get,
+        f"{organization_url.rstrip('/')}/_apis/projects",
+        params={"api-version": "7.1", "$top": 100},
+        auth=("", pat),
+        timeout=30,
+    )
+    response.raise_for_status()
+    payload = response.json()
+    projects = payload.get("value", []) if isinstance(payload, dict) else []
+    names = []
+    seen = set()
+    for project in projects:
+        if not isinstance(project, dict):
+            continue
+        name = project.get("name")
+        if name and str(name).strip() and str(name).strip().casefold() not in seen:
+            normalized = str(name).strip()
+            seen.add(normalized.casefold())
+            names.append(normalized)
+    return sorted(names, key=str.casefold)
 
 
 def get_work_item_comments(work_item_tracking_client, work_item_id, pat, work_item=None):

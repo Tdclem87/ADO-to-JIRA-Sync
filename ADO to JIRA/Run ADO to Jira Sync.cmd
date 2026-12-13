@@ -34,7 +34,6 @@ if errorlevel 1 echo WARNING: pip could not be updated; continuing with the inst
 "%PYTHON%" -m pip install -r "%~dp0requirements.txt"
 if errorlevel 1 goto setup_failed
 
-:restart
 echo.
 echo ===== Azure DevOps to Jira Sync =====
 echo Starting a new run with %SCRIPT%...
@@ -43,9 +42,7 @@ echo.
 "%PYTHON%" "%SCRIPT%"
 echo.
 echo Run completed.
-echo The session will restart automatically.
-echo Restarting from the first prompt...
-goto restart
+exit /b %errorlevel%
 
 :missing_python
 echo Python 3 is required to run this app. Install Python and launch again.

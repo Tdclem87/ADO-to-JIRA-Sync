@@ -10,6 +10,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from models import AppConfig, RUNTIME
+import ado_client
+from network import create_http_session
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -23,6 +25,11 @@ APP_VERSION = next(
     (path.read_text(encoding="utf-8").strip() for path in VERSION_PATHS if path.is_file()),
     "0+unknown",
 )
+
+
+def set_config_path(path):
+    global CONFIG_PATH
+    CONFIG_PATH = Path(path).expanduser().resolve()
 DEFAULT_MAX_ATTACHMENT_SIZE_MB = 100
 ANSI_RED = "\033[31m"
 ANSI_GREEN = "\033[32m"
@@ -208,6 +215,35 @@ def load_configuration():
         max_attachment_bytes = int(max_attachment_size_mb * 1024 * 1024)
         if failure_mode not in {"continue", "stop"}:
             raise ValueError("failure_mode must be 'continue' or 'stop'.")
+        queue_monitor = configuration.get("queue_monitor", {})
+        if not isinstance(queue_monitor, dict):
+            raise ValueError("queue_monitor must be an object.")
+        update_grouping = configuration.get("update_grouping", {})
+        if not update_grouping:
+            update_grouping = {
+                "enabled": True,
+                "window_minutes": 15,
+                "manual_mode": "immediate",
+                "automated_mode": "grouped",
+                "merge_manual_update_categories": True,
+                "categories": {
+                    "status_assignment": True,
+                    "priority_classification": True,
+                    "engineering_comments": True,
+                    "technical_fields": True,
+                    "attachments": True,
+                    "critical_events": True,
+                },
+                "critical": {
+                    "field_names": [],
+                    "states": [],
+                },
+            }
+        if not isinstance(update_grouping, dict):
+            raise ValueError("update_grouping must be an object.")
+        unattended = configuration.get("unattended", {})
+        if not isinstance(unattended, dict):
+            raise ValueError("unattended must be an object.")
     except (KeyError, TypeError, AttributeError) as error:
         raise RuntimeError(
             "Configuration must include ado_configs and jira settings."
@@ -225,10 +261,411 @@ def load_configuration():
         state_path=STATE_PATH,
         app_version=APP_VERSION,
         failure_mode=failure_mode,
+        queue_monitor=queue_monitor,
+        update_grouping=update_grouping,
+        unattended=unattended,
     )
     RUNTIME.logger.info(
         "Loaded configuration for %d Azure DevOps organization(s).",
         len(ado_configs),
+    )
+
+
+def set_update_grouping(enabled):
+    if not isinstance(enabled, bool):
+        raise ValueError("Update grouping enabled value must be true or false.")
+    try:
+        configuration = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"Could not update grouping settings in {CONFIG_PATH}: {error}"
+        ) from error
+
+    grouping = configuration.setdefault("update_grouping", {})
+    if not isinstance(grouping, dict):
+        grouping = {}
+        configuration["update_grouping"] = grouping
+    grouping.setdefault("window_minutes", 15)
+    grouping.setdefault("manual_mode", "immediate")
+    grouping.setdefault("automated_mode", "grouped")
+    grouping.setdefault("merge_manual_update_categories", True)
+    grouping.setdefault(
+        "categories",
+        {
+            "status_assignment": True,
+            "priority_classification": True,
+            "engineering_comments": True,
+            "technical_fields": True,
+            "attachments": True,
+            "critical_events": True,
+        },
+    )
+    grouping.setdefault("critical", {"field_names": [], "states": []})
+    grouping["enabled"] = enabled
+
+    temporary_path = CONFIG_PATH.with_suffix(".tmp")
+    temporary_path.write_text(
+        json.dumps(configuration, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(CONFIG_PATH)
+    load_configuration()
+    RUNTIME.logger.info(
+        "Intelligent update grouping %s.",
+        "enabled" if enabled else "disabled",
+    )
+
+
+def set_queue_monitor(enabled):
+    if not isinstance(enabled, bool):
+        raise ValueError("Queue monitor enabled value must be true or false.")
+    try:
+        configuration = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"Could not update queue monitor settings in {CONFIG_PATH}: {error}"
+        ) from error
+
+    queue_monitor = configuration.setdefault("queue_monitor", {})
+    if not isinstance(queue_monitor, dict):
+        queue_monitor = {}
+        configuration["queue_monitor"] = queue_monitor
+    queue_monitor.setdefault("checkpoint_path", "queue_checkpoints.json")
+    queue_monitor.setdefault("rules", [])
+    queue_monitor["enabled"] = enabled
+
+    temporary_path = CONFIG_PATH.with_suffix(".tmp")
+    temporary_path.write_text(
+        json.dumps(configuration, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(CONFIG_PATH)
+    load_configuration()
+    RUNTIME.logger.info(
+        "ADO support queue monitor %s.",
+        "enabled" if enabled else "disabled",
+    )
+
+
+def set_unattended_writes(enabled):
+    if not isinstance(enabled, bool):
+        raise ValueError("Unattended writes enabled value must be true or false.")
+    try:
+        configuration = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"Could not update unattended settings in {CONFIG_PATH}: {error}"
+        ) from error
+
+    unattended = configuration.setdefault("unattended", {})
+    if not isinstance(unattended, dict):
+        unattended = {}
+        configuration["unattended"] = unattended
+    unattended.setdefault("lock_stale_seconds", 86400)
+    unattended["allow_jira_writes"] = enabled
+
+    temporary_path = CONFIG_PATH.with_suffix(".tmp")
+    temporary_path.write_text(
+        json.dumps(configuration, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(CONFIG_PATH)
+    load_configuration()
+    RUNTIME.logger.info(
+        "Unattended Jira writes %s.",
+        "enabled" if enabled else "disabled",
+    )
+
+
+def set_unattended_lock_timeout(seconds):
+    if not isinstance(seconds, int) or seconds < 60:
+        raise ValueError("Lock stale timeout must be at least 60 seconds.")
+    try:
+        configuration = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"Could not update unattended settings in {CONFIG_PATH}: {error}"
+        ) from error
+
+    unattended = configuration.setdefault("unattended", {})
+    if not isinstance(unattended, dict):
+        unattended = {}
+        configuration["unattended"] = unattended
+    unattended.setdefault("allow_jira_writes", False)
+    unattended["lock_stale_seconds"] = seconds
+
+    temporary_path = CONFIG_PATH.with_suffix(".tmp")
+    temporary_path.write_text(
+        json.dumps(configuration, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(CONFIG_PATH)
+    load_configuration()
+
+
+def add_queue_monitor_rule():
+    try:
+        configuration = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"Could not read {CONFIG_PATH}: {error}"
+        ) from error
+
+    ado_configs = configuration.get("ado_configs", {})
+    if not isinstance(ado_configs, dict) or not ado_configs:
+        raise RuntimeError("Configure at least one Azure DevOps organization first.")
+
+    print("\nAdd Support Queue Rule")
+    print("======================")
+    print("Each rule defines when an ADO work item belongs in the support queue.")
+    print("Rules are read-only discovery rules; no Jira ticket is created here.")
+    valid_prefixes = ", ".join(sorted(str(prefix).upper() for prefix in ado_configs))
+    print(
+        "\nOrganization prefixes are the short names already configured under "
+        "ado_configs, such as MBSD or ONSD."
+    )
+    while True:
+        prefix_input = get_required_input(
+            f"Organization prefix(es), comma-separated ({valid_prefixes}): "
+        )
+        prefixes = [
+            item.strip().upper()
+            for item in prefix_input.split(",")
+            if item.strip()
+        ]
+        prefixes = list(dict.fromkeys(prefixes))
+        if prefixes and all(
+            any(str(existing).upper() == prefix for existing in ado_configs)
+            for prefix in prefixes
+        ):
+            break
+        print_error(
+            f"Choose organization prefix(es) from: {valid_prefixes}"
+        )
+
+    print(
+        "\nADO project names are the exact Azure DevOps Team Project names "
+        "that contain the work items."
+    )
+    projects = []
+    for prefix in prefixes:
+        configured_name = next(
+            (
+                name
+                for name in ado_configs
+                if str(name).upper() == prefix
+            ),
+            prefix,
+        )
+        organization_url = ado_configs[configured_name]["organization_url"]
+        pat_name = f"AZDO_{prefix}_PAT"
+        pat = os.environ.get(pat_name)
+        discovered_projects = []
+        if pat:
+            try:
+                if RUNTIME.session is None:
+                    RUNTIME.session = create_http_session()
+                discovered_projects = ado_client.list_ado_projects(
+                    organization_url,
+                    pat,
+                )
+            except Exception as error:
+                RUNTIME.logger.warning(
+                    "Could not discover ADO projects for %s: %s",
+                    organization_url,
+                    error,
+                )
+                print_error(
+                    f"Could not list projects for {prefix}; "
+                    "you can enter project names manually."
+                )
+        else:
+            print_error(
+                f"Environment variable {pat_name} is not set; "
+                "project discovery is unavailable."
+            )
+
+        if discovered_projects:
+            print(f"\nAvailable projects for {prefix}:")
+            for index, project_name in enumerate(discovered_projects, start=1):
+                print(f"{index}. {project_name}")
+            selection = get_prompt_input(
+                "Select project numbers or enter project names, "
+                "comma-separated: "
+            ).strip()
+            selected = []
+            for item in selection.split(","):
+                value = item.strip()
+                if value.isdigit():
+                    position = int(value)
+                    if 1 <= position <= len(discovered_projects):
+                        selected.append(discovered_projects[position - 1])
+                elif value:
+                    selected.append(value)
+            projects.extend(selected)
+        else:
+            projects_input = get_required_input(
+                f"ADO project name(s) for {prefix}, comma-separated: "
+            )
+            projects.extend(
+                item.strip()
+                for item in projects_input.split(",")
+                if item.strip()
+            )
+    projects = list(dict.fromkeys(projects))
+    if not projects:
+        raise RuntimeError("At least one ADO project is required.")
+
+    print(
+        "\nJurisdiction is an optional review label, such as MBSD or LTC, "
+        "used to identify which rule matched the work item."
+    )
+    jurisdiction = get_prompt_input(
+        "Jurisdiction label (optional, press Enter for none): "
+    ).strip()
+    print(
+        "\nAssigned ADO users are exact ADO identity/display names. "
+        "Matching is case-insensitive and partial. Use * for a wildcard "
+        "(up to two * characters per value), for example: Tim*, *Clements."
+    )
+    while True:
+        assigned_input = get_prompt_input(
+            "Assigned ADO users, comma-separated (optional): "
+        ).strip()
+        assigned_users = list(dict.fromkeys(
+            item.strip()
+            for item in assigned_input.split(",")
+            if item.strip()
+        ))
+        invalid_patterns = [
+            pattern for pattern in assigned_users
+            if pattern.count("*") > 2
+            or any(character in pattern for character in ("?", "[", "]"))
+            or len(pattern) > 100
+            or pattern.strip("*") == ""
+        ]
+        if not invalid_patterns:
+            break
+        print_error(
+            "Assigned-user patterns support only text and up to two '*'; "
+            "remove unsupported wildcard characters."
+        )
+    print(
+        "\nSupport tags are exact Azure DevOps tag names matched by "
+        "case-insensitive partial matching. Use * for a wildcard "
+        "(up to two * characters per tag), for example i3* or *verticals."
+    )
+    while True:
+        tags_input = get_prompt_input(
+            "Support tags, comma-separated (optional): "
+        ).strip()
+        tags = list(dict.fromkeys(
+            item.strip()
+            for item in tags_input.split(",")
+            if item.strip()
+        ))
+        invalid_patterns = [
+            pattern for pattern in tags
+            if pattern.count("*") > 2
+            or any(character in pattern for character in ("?", "[", "]"))
+            or len(pattern) > 100
+            or pattern.strip("*") == ""
+        ]
+        if not invalid_patterns:
+            break
+        print_error(
+            "Tag patterns support only text and up to two '*'; "
+            "remove unsupported wildcard characters."
+        )
+    if not assigned_users and not tags:
+        raise RuntimeError(
+            "Add at least one assigned user or support tag."
+        )
+
+    while True:
+        print(
+            "\nInitial lookback is used only before this organization/project "
+            "scope has a successful discovery checkpoint."
+        )
+        print(
+            "Example: 30 searches for relevant changed work items from the "
+            "past 30 days on the first discovery. After the first successful "
+            "run, the saved checkpoint replaces this lookback."
+        )
+        lookback_input = get_prompt_input(
+            "Initial changed-item lookback in days [30]: "
+        ).strip()
+        if not lookback_input:
+            lookback_days = 30
+            break
+        if lookback_input.isdigit() and int(lookback_input) > 0:
+            lookback_days = int(lookback_input)
+            break
+        print_error("Enter a positive number of days.")
+
+    print(
+        "\nCheckpoint monitoring searches for work items whose ADO changed "
+        "date is newer than this organization/project's last successful run."
+    )
+    print(
+        "The checkpoint is saved atomically only after discovery succeeds; "
+        "failed API queries do not advance it."
+    )
+    monitor_changed = get_prompt_input(
+        "Monitor items changed since the discovery checkpoint? (yes/no) [yes]: "
+    ).strip().lower()
+    monitor_changed_since_checkpoint = (
+        monitor_changed not in {"n", "no"}
+    )
+    print(
+        "\nInclude previously synchronized work items causes the monitor "
+        "to add items already mapped to Jira if they also match a changed "
+        "date, assignment, or tag criterion."
+    )
+    include_synchronized = get_prompt_input(
+        "Include previously synchronized work items? (yes/no) [yes]: "
+    ).strip().lower()
+    include_synchronized = include_synchronized not in {"n", "no"}
+
+    rule = {
+        "enabled": True,
+        "organization_prefixes": prefixes,
+        "projects": projects,
+        "assigned_users": assigned_users,
+        "tags": tags,
+        "monitor_changed_since_checkpoint": monitor_changed_since_checkpoint,
+        "include_synchronized": include_synchronized,
+        "initial_lookback_days": lookback_days,
+    }
+    if jurisdiction:
+        rule["jurisdiction"] = jurisdiction
+
+    queue_monitor = configuration.setdefault("queue_monitor", {})
+    if not isinstance(queue_monitor, dict):
+        queue_monitor = {}
+        configuration["queue_monitor"] = queue_monitor
+    queue_monitor.setdefault("checkpoint_path", "queue_checkpoints.json")
+    rules = queue_monitor.setdefault("rules", [])
+    if not isinstance(rules, list):
+        rules = []
+        queue_monitor["rules"] = rules
+    rules.append(rule)
+
+    temporary_path = CONFIG_PATH.with_suffix(".tmp")
+    temporary_path.write_text(
+        json.dumps(configuration, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    temporary_path.replace(CONFIG_PATH)
+    load_configuration()
+    RUNTIME.logger.info(
+        "Added support queue rule for organizations %s and projects %s.",
+        ", ".join(prefixes),
+        ", ".join(projects),
+    )
+    print(
+        f"Added support queue rule for "
+        f"{', '.join(prefixes)} / {', '.join(projects)}."
     )
 
 
@@ -379,6 +816,40 @@ def add_organization_configuration():
         print("Restart the launcher after setting the PAT so it can read the new variable.")
 
 
+def parse_bulk_work_item_ids(input_value):
+    input_value = input_value.strip()
+    candidates = []
+    file_path = Path(input_value).expanduser()
+    if file_path.is_file():
+        try:
+            text = file_path.read_text(encoding="utf-8")
+        except OSError as error:
+            raise RuntimeError(f"Could not read work-item ID file {file_path}: {error}") from error
+        candidates.extend(re.split(r"[,\s]+", text))
+    else:
+        candidates.extend(re.split(r"[,\s]+", input_value))
+
+    work_item_ids = []
+    seen = set()
+    invalid = []
+    for candidate in candidates:
+        value = candidate.strip().strip("\"'")
+        if not value:
+            continue
+        if re.fullmatch(r"\d{4,}", value):
+            if value not in seen:
+                seen.add(value)
+                work_item_ids.append(value)
+        else:
+            invalid.append(value)
+    if invalid:
+        print_error(
+            "Ignored invalid work-item IDs (use numeric IDs with at least four digits): "
+            + ", ".join(invalid)
+        )
+    return work_item_ids
+
+
 def get_sync_target():
     load_run_state()
     while True:
@@ -394,7 +865,7 @@ def get_sync_target():
         )
         value = read_console_input_or_function_key(
             f"Jira issue key ({valid_prefixes}; F1 README; F2 add organization; "
-            f"F3 changelog; C create ticket): ",
+            f"F3 changelog; C create ticket; Q discover support queue): ",
             previous_value=previous_issue_key,
         )
         if value.upper() == "F1":
@@ -408,6 +879,8 @@ def get_sync_target():
             continue
         if value.upper() == "F4":
             continue
+        if value.upper() == "Q":
+            return {"mode": "queue_review"}
         if value.upper() == "C":
             while True:
                 prefix = get_required_input(
@@ -425,15 +898,27 @@ def get_sync_target():
                     break
                 print_error(f"Choose one of the configured prefixes: {valid_prefixes}.")
 
-            while True:
-                work_item_id = get_required_input("ADO work item ID: ")
-                if re.fullmatch(r"\d{4,}", work_item_id):
-                    break
-                print_error("Enter a numeric ADO work item ID with at least four digits.")
+            input_value = get_required_input(
+                "ADO work item IDs (comma-separated) or text file path: "
+            )
+            work_item_ids = parse_bulk_work_item_ids(input_value)
+            if not work_item_ids:
+                print_error("No valid ADO work item IDs were found.")
+                continue
+            print(
+                "Validated work item IDs: "
+                + ", ".join(work_item_ids)
+            )
+            if len(work_item_ids) == 1:
+                return {
+                    "mode": "create",
+                    "prefix": configured_prefix,
+                    "work_item_id": work_item_ids[0],
+                }
             return {
-                "mode": "create",
+                "mode": "bulk_create",
                 "prefix": configured_prefix,
-                "work_item_id": work_item_id,
+                "work_item_ids": work_item_ids,
             }
         if not value:
             print_error("A Jira issue key is required.")

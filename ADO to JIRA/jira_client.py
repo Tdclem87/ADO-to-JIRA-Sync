@@ -75,28 +75,50 @@ def _post_with_rate_limit_retry(url, data_factory=None, **kwargs):
 
 
 def get_attachment_size(attachment, pat):
-    response = RUNTIME.session.head(
+    head_response = RUNTIME.session.head(
         attachment["url"],
         auth=("", pat),
         allow_redirects=True,
         timeout=30,
     )
-    if response.status_code in {405, 501}:
-        response.close()
-        response = RUNTIME.session.get(
-            attachment["url"],
-            auth=("", pat),
-            stream=True,
-            timeout=30,
-        )
     try:
-        response.raise_for_status()
-        try:
-            return int(response.headers.get("Content-Length", ""))
-        except ValueError:
+        if head_response.status_code not in {401, 403, 405, 501}:
+            head_response.raise_for_status()
+            content_length = head_response.headers.get("Content-Length")
+            if content_length:
+                try:
+                    return int(content_length)
+                except (TypeError, ValueError):
+                    return None
             return None
     finally:
-        response.close()
+        head_response.close()
+
+    get_response = RUNTIME.session.get(
+        attachment["url"],
+        auth=("", pat),
+        headers={"Range": "bytes=0-0"},
+        stream=True,
+        timeout=30,
+    )
+    try:
+        if get_response.status_code in {401, 403, 405, 501}:
+            return None
+        get_response.raise_for_status()
+        content_range = get_response.headers.get("Content-Range")
+        if content_range:
+            total_marker = content_range.rsplit("/", 1)[-1]
+            if total_marker.isdigit():
+                return int(total_marker)
+        content_length = get_response.headers.get("Content-Length")
+        if content_length:
+            try:
+                return int(content_length)
+            except (TypeError, ValueError):
+                pass
+        return None
+    finally:
+        get_response.close()
 
 
 def get_jira_issue_data(issue_key, jira_api_token, include_comments=True):
@@ -241,6 +263,62 @@ def find_jira_issues_by_label(project_key, label, jira_api_token):
     response.raise_for_status()
     issues = response.json().get("issues", [])
     return [issue["key"] for issue in issues if issue.get("key")]
+
+
+def _contains_authoritative_reference(value, reference):
+    if isinstance(value, str):
+        return reference in value
+    if isinstance(value, dict):
+        return any(
+            _contains_authoritative_reference(child, reference)
+            for child in value.values()
+        )
+    if isinstance(value, list):
+        return any(
+            _contains_authoritative_reference(child, reference)
+            for child in value
+        )
+    return False
+
+
+def find_jira_issues_by_authoritative_reference(
+    project_key,
+    durable_marker,
+    source_url,
+    jira_api_token,
+):
+    config = RUNTIME.config
+    candidate_keys = set()
+
+    for jql in (
+        f'project = "{project_key}" AND labels = "{durable_marker}"',
+        f'project = "{project_key}" AND text ~ "{source_url}"',
+    ):
+        response = RUNTIME.session.get(
+            f"{config.jira_base_url}/rest/api/3/search/jql",
+            params={
+                "jql": jql,
+                "maxResults": 50,
+                "fields": "key,labels,description",
+            },
+            auth=(config.jira_email, jira_api_token),
+            headers={"Accept": "application/json"},
+            timeout=30,
+        )
+        response.raise_for_status()
+        for issue in response.json().get("issues", []):
+            issue_key = issue.get("key")
+            fields = issue.get("fields", {}) or {}
+            labels = fields.get("labels", []) or []
+            if issue_key and durable_marker in labels:
+                candidate_keys.add(issue_key)
+            elif issue_key and _contains_authoritative_reference(
+                fields.get("description"),
+                source_url,
+            ):
+                candidate_keys.add(issue_key)
+
+    return sorted(candidate_keys)
 
 
 def create_jira_issue(

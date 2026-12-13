@@ -12,5 +12,50 @@
     "email": "your.email@example.com"
   },
   "max_attachment_size_mb": 100,
-  "failure_mode": "continue"
+  "failure_mode": "continue",
+  "queue_monitor": {
+    "enabled": false,
+    "checkpoint_path": "queue_checkpoints.json",
+    "rules": [
+      {
+        "enabled": true,
+        "organization_prefix": "ORG1",
+        "project": "Support",
+        "jurisdiction": "Example",
+        "assigned_users": [
+          "support analyst"
+        ],
+        "tags": [
+          "Support",
+          "Needs-Jira"
+        ],
+        "monitor_changed_since_checkpoint": true,
+        "include_synchronized": true,
+        "initial_lookback_days": 30
+      }
+    ]
+  },
+  "update_grouping": {
+    "enabled": true,
+    "window_minutes": 15,
+    "manual_mode": "immediate",
+    "automated_mode": "grouped",
+    "merge_manual_update_categories": true,
+    "categories": {
+      "status_assignment": true,
+      "priority_classification": true,
+      "engineering_comments": true,
+      "technical_fields": true,
+      "attachments": true,
+      "critical_events": true
+    },
+    "critical": {
+      "field_names": [],
+      "states": []
+    }
+  },
+  "unattended": {
+    "allow_jira_writes": false,
+    "lock_stale_seconds": 86400
+  }
 }

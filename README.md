@@ -13,6 +13,10 @@ This repo is intentionally split into public-safe and local-only files:
 - `transforms.py` - comment, attachment, and field-value transformations
 - `models.py` - application configuration and shared runtime state
 - `sync_service.py` - synchronization workflow and posting orchestration
+- `menu.py` - numbered command-line menu and Settings workflows
+- `queue_monitor.py` - read-only ADO WIQL queue discovery
+- `update_grouper.py` - fixed-window Jira update grouping
+- `run_lock.py` - unattended execution locking and stale-lock recovery
 - `config.example.json` - example configuration template
 - `README.md` - public documentation
 - `Run ADO to Jira Sync.cmd` - Windows launcher and Command Prompt fallback
@@ -98,6 +102,8 @@ Example format:
 ```
 
 The optional `max_attachment_size_mb` setting controls the upload limit. It defaults to `100` when omitted. Attachments larger than this limit are not uploaded; their Azure DevOps links are posted to Jira instead.
+
+Attachment size preflight first uses a HEAD request. If ADO rejects HEAD with 401/403 or does not support it, the application retries with a small streamed range GET and reads `Content-Range` or `Content-Length` when available. If both methods are blocked or omit size information, the app reports the size as unknown and continues to the normal upload step. The upload itself downloads the attachment in streamed chunks and enforces `max_attachment_size_mb` independently, so a successful download can still be uploaded or linked without relying on the preflight warning.
 
 The organization prefix is used to build the expected environment variable name for that PAT.
 
@@ -260,15 +266,172 @@ Keep any existing issue-type mappings in that prefix's `jira_issue_type_mappings
 
 After you enter a Jira issue key, the script automatically loads and displays the Jira title/summary and selected ADO work item ID. It extracts the first standalone number with at least four digits; for example, `196236 - IRP-PRIO-INC000037757282 - Error message` and `BUG 522880 - MPI Registration` produce ADO IDs `196236` and `522880`, while the embedded incident number is ignored. If no four-or-more-digit number is found, the run stops instead of asking for a replacement ID. Detailed retrieval logs and the safety preflight are always shown. The preflight identifies the target Jira issue and source organizations, lists the comments, status changes, field values, and attachment URLs/dispositions planned for posting, and warns about oversized, unknown-size, and very large text values. Large comments and field values are sent in full rather than silently truncated; Jira rejection is reported as a failed item. The script then asks whether to post the planned updates to Jira; answer `yes` or `no` (`y` and `n` are accepted) to continue or cancel without Jira changes.
 
+## Bulk work-item synchronization
+
+From the Jira issue prompt, enter `C` to create or reuse one Jira ticket per ADO work item. Enter work-item IDs as a comma-separated list, for example:
+
+```text
+510626, 510627, 510628
+```
+
+You can also enter the path to a text file containing IDs separated by commas, spaces, or newlines:
+
+```text
+C:\Users\YourName\Documents\ado-work-items.txt
+```
+
+Invalid IDs are ignored and duplicate IDs are removed. Bulk runs always begin in preview mode. The preview lists each ticket creation/reuse decision without creating or updating Jira issues. Choose one of the following batch actions:
+
+- `P` - preview only and cancel without Jira writes
+- `A` - approve the entire batch
+- `I` - approve each work item individually
+- `C` - cancel the batch
+
+Work items are processed independently. A failed item is recorded in the SQLite ledger and does not prevent later items from completing. The final summary reports the submitted, created, updated, unchanged, skipped, and failed totals.
+
+Rerunning a batch reuses existing Jira issue mappings and labels and rechecks ledger/Jira markers before posting comments or attachments. It does not deliberately create duplicate tickets or synchronized content.
+
+## ADO support queue discovery
+
+The support queue monitor is optional and disabled by default.
+
+Enable or disable it through the command-line UI:
+
+1. Open **6. Settings & Configuration**
+2. Choose **4. Enable/Disable Support Queue Discovery**
+3. Confirm enable or disable
+
+Use **5. Check Support Queue Status** to verify enabled state, active rules, PAT variables, organization/project scopes, and optionally run a read-only test discovery. Use **6. View Support Queue Rules** to review configured organizations, projects, assigned users, and tags. Use **7. Add Support Queue Rule** to build a rule step by step through the CLI; the app saves it to `config.json`. If there are no active rules, enabling discovery starts the rule-building wizard instead of enabling an empty queue.
+
+If the status check or Recent Sync Results view finds missing configuration, missing credentials, ADO discovery API errors, unreadable audit records, or completed-with-errors runs, it offers to open the existing `logs` folder in Windows Explorer, Finder, or the desktop file manager. The detailed operational record is `logs/activity.log`.
+
+To discover candidates manually, choose **4. Discover Support Queue** from the main menu.
+
+Add a `queue_monitor` object to `config.json`:
+
+```json
+{
+  "queue_monitor": {
+    "enabled": true,
+    "checkpoint_path": "queue_checkpoints.json",
+    "rules": [
+      {
+        "enabled": true,
+        "organization_prefix": "MBSD",
+        "project": "Support",
+        "jurisdiction": "Example",
+        "assigned_users": ["Analyst One", "Analyst Two"],
+        "tags": ["Support", "Needs-Jira"],
+        "monitor_changed_since_checkpoint": true,
+        "include_synchronized": true,
+        "initial_lookback_days": 30
+      }
+    ]
+  }
+}
+```
+
+- `organization_prefix` must match an existing key in `ado_configs`. It is a short local label, not an ADO project name.
+- `organization_prefixes` is an array alternative for applying one rule to several configured organizations.
+- `project` is the exact Azure DevOps Team Project name. Use `projects` as an array for several projects.
+- The rule wizard discovers project names from each configured organization's URL and PAT, then presents them as a numbered list. Enter comma-separated numbers or names. If discovery is unavailable, enter project names manually.
+- `jurisdiction` is an optional label for reporting and review, such as a business unit or legal jurisdiction. It does not filter ADO queries.
+- `assigned_users` accepts ADO display names or identity values. Matching is case-insensitive and partial by default. Use `*` for limited wildcards, up to two per value (`Tim*`, `*Clements`, or `*vertical*`).
+- `tags` uses case-insensitive partial matching. Use `*` for limited wildcards, up to two per value (`i3*`, `*verticals`, or `*jira*`). Azure DevOps `CONTAINS` is used as a discovery prefilter, then the app verifies the final match locally.
+- `monitor_changed_since_checkpoint` is the changed-date rule. It discovers items modified after the saved checkpoint for that organization/project scope.
+- `include_synchronized` includes work items that already have a Jira mapping only when they also match a changed-date, assignment, or tag criterion. It does not discover every old synchronized item.
+- `initial_lookback_days` controls only the first discovery for a new organization/project scope. For example, `30` searches for work items changed during the 30 days before the first discovery.
+- After the first successful discovery, the application saves a timestamp in `queue_checkpoints.json` separately for each organization/project. Later runs search for changes after that timestamp instead of repeatedly looking back 30 days.
+- If a discovery query or detail retrieval fails for a scope, that scope's checkpoint is not advanced. The next run may rediscover the same candidates rather than permanently lose unprocessed items.
+
+Discovery is read-only for ADO and Jira. It does not create or update Jira tickets. Each successful organization/project scope updates an atomic JSON checkpoint. If any query or detail retrieval fails for that scope, its checkpoint is not advanced.
+
+Queue review lists stable organization/project/work-item identities and discovery reasons. Candidates can then be sent to the existing bulk preview workflow, where approval is still required before Jira writes.
+
+## Intelligent update grouping
+
+Update grouping is enabled by default for new and existing configurations that omit the setting. Manual runs merge status, priority, and technical-field changes for one work item into a single "Work item updates" comment.
+
+Use the command-line UI to change it:
+
+1. Open menu **6. Settings & Configuration**
+2. Choose **3. Enable/Disable Intelligent Update Grouping**
+3. Confirm enable or disable
+
+The setting is saved to `config.json`. It can also be changed directly with `"enabled": true` or `"enabled": false` under `update_grouping`.
+
+Enable it in `config.json`:
+
+```json
+"update_grouping": {
+  "enabled": true,
+  "window_minutes": 15,
+  "manual_mode": "immediate",
+  "automated_mode": "grouped",
+  "categories": {
+    "status_assignment": true,
+    "priority_classification": true,
+    "engineering_comments": true,
+    "technical_fields": true,
+    "attachments": true,
+    "critical_events": true
+  },
+  "critical": {
+    "field_names": ["System.Priority", "Microsoft.VSTS.Common.Priority"],
+    "states": ["Blocked", "Escalated"]
+  }
+}
+```
+
+- `window_minutes` defaults to 15 and uses fixed UTC time windows.
+- Manual synchronization processes immediately unless `manual_mode` is changed.
+- Existing comments retain their author and timestamp.
+- Engineering comment text is copied without AI summaries or text rewriting.
+- Intermediate field revisions remain available in the SQLite audit ledger.
+- Status, priority, technical-field, comment, attachment, and critical-event categories are kept separate.
+- Grouping never combines different work items, organizations, projects, or fixed time windows.
+- Preview mode prints the exact proposed grouped Jira comment text and source events.
+
+Grouping uses deterministic markers and SQLite event-to-comment mappings. Jira posting is reconciled after uncertain outcomes before it retries. Attachment uploads and comment posting remain independent. Set `"enabled": false` to retain single-event synchronization.
+
+## Jira ticket matching and duplicate prevention
+
+Before creating a Jira ticket, the application resolves the ADO work item in this order:
+
+1. Existing mapping in `sync_ledger.sqlite3`.
+2. A verified creation claim from an interrupted Jira creation.
+3. Jira search for an exact durable ADO label or exact ADO work-item URL.
+4. Manual-review status when multiple authoritative matches exist.
+5. Eligible-for-creation status when no authoritative match exists.
+
+The primary durable reference is the ADO source URL combined with organization and project identity. The existing `ado-<prefix>-<work-item-id>` label remains supported and is stored on new Jira tickets.
+
+The application does not use ticket title similarity as evidence. It reuses exactly one verified match; multiple matches remain blocked until manual review. Conflicting ledger and Jira mappings are not overwritten.
+
+If Jira creates a ticket but the SQLite mapping update fails, a durable creation claim is retained. Reprocessing the ADO item checks that claim and the Jira label/URL before any new creation attempt.
+
 Generated Jira comments use clear headings that lead with the useful state or field changes. Field updates use bold field names in an "Updated fields" bullet list, while work item, revision, changed-by, and changed-date details appear in a separate muted-gray metadata line. ADO comment bodies are displayed first, with created-by and created-date metadata also displayed in muted gray. The sync-reference footer remains muted and supports retry reconciliation; older comments with bracketed markers are still recognized.
 
 Non-status field update comments include the Azure DevOps field names, previous and new values, revision, and editor. HTML field values such as descriptions are converted to readable plain text, and formatting-only changes that render identically are omitted. State and audit-only fields are omitted because status comments already cover state changes. The initial work item creation revision is not treated as a field update. The first sync checks the latest revision; later runs process new revisions incrementally and retry any revision left pending by a prior failure.
 
 Interactive console prompts are green so they stand out. Validation and operational error messages remain red.
 
-At the Jira issue-key prompt, press `F1` to display this README, `F2` to add an Azure DevOps organization, or `F3` to display the changelog. Enter `C` to create a Jira ticket from one ADO work item. The `F2` flow asks for a Jira project-key prefix and Azure DevOps organization URL, then saves that mapping to the local `config.json` while retaining the existing Jira account settings. Add the new prefix's PAT to Windows as `AZDO_<PREFIX>_PAT` and restart the launcher so it can read the new environment variable. On non-Windows terminals, enter `F1`, `F2`, or `F3` as text instead of pressing the function key.
+The application starts with a numbered main menu:
 
-Press the Up arrow at the Jira issue-key prompt to retry the ticket number used by the previous sync. The last ticket is restored in the prompt so it can be accepted with Enter or edited before the next run.
+1. Sync Existing Jira Ticket
+2. Create Jira Ticket from ADO
+3. Bulk Synchronization
+4. Discover Support Queue
+5. View Recent Sync Results
+6. Settings & Configuration
+7. Help & Documentation
+0. Exit
+
+Menu option 6 contains organization configuration and the changelog. Menu option 7 contains README and changelog access. Previous Jira issue-key retry behavior remains available within Sync Existing Jira Ticket. Invalid menu selections are rejected without stopping the application.
+
+Normal application startup automatically checks for Git updates and uses fast-forward-only updates. Local tracked changes are never overwritten, and startup continues with the current version if the update check fails. Startup also upgrades pip when the package index is available. If the pip upgrade fails, startup warns and continues with the installed pip version. Dependency installation still occurs only when the requirements marker indicates a change or the environment is missing.
+
+When a Jira ticket is created or reused and when a synchronization summary completes, the console includes the direct Azure DevOps work-item URL. Bulk summaries include one work-item URL for each submitted item.
 
 During first-time setup, enter each organization's project-key prefix and URL in turn; there is no organization-count prompt. Press `F4` after the last organization to continue to the Jira settings. On non-Windows terminals, enter `F4` as text.
 
@@ -305,6 +468,59 @@ Each script invocation also receives a short session ID and a run ID. Activity l
 The script keeps a local `run_state.json` with the latest status, target issue, work-item IDs, counts, and failures. A run with handled item failures ends as `completed_with_errors`; a `running` status after an interruption means the previous session did not finish normally. A local SQLite `sync_ledger.sqlite3` records source snapshots, event statuses, and target Jira IDs for replay-safe runs. Each run also exports decisions and an attachment source-URL-to-Jira-target mapping as `audit/sync-<run-id>.json`. These files contain synced work-item content and URLs, so keep the ignored runtime data local and access-controlled.
 
 Set `failure_mode` in `config.json` to `continue` (the default) to record an item failure and continue, or `stop` to stop after the first item failure. Handled failures and reasons appear in the console summary, run state, and audit export. Shared HTTP-session requests and Azure DevOps SDK work-item reads retry transient 429/5xx responses; Jira writes use bounded retries and reconcile uncertain results before retrying.
+
+## Scheduled and unattended execution
+
+The application supports a non-interactive command-line mode for Windows Task Scheduler or later server/VM deployment. Interactive behavior remains the default when no command-line mode is supplied.
+
+Preview-only discovery (recommended for initial testing):
+
+```powershell
+py ".\ADO to JIRA\clean_ado_to_jira_sync.py" --preview-only --verbose
+```
+
+Automated discovery without Jira writes:
+
+```powershell
+py ".\ADO to JIRA\clean_ado_to_jira_sync.py" --automated --verbose
+```
+
+Automated Jira writes require both command-line approval and configuration approval:
+
+```json
+"unattended": {
+  "allow_jira_writes": true,
+  "lock_stale_seconds": 86400
+}
+```
+
+Then run:
+
+```powershell
+py ".\ADO to JIRA\clean_ado_to_jira_sync.py" --automated --allow-jira-writes --quiet
+```
+
+`--config C:\path\config.json` selects an alternate configuration. `--preview-only` always disables Jira writes even if automation settings permit writes. Exit codes are `0` for success, `1` for failure, `2` for an overlapping active run, and `130` for interruption.
+
+The unattended lock is stored beside `sync_ledger.sqlite3` as `ado_to_jira_sync.lock`. It records PID and start time. A live PID prevents overlap; stale or unknown lock records are recovered after the configured stale timeout.
+
+Test manually before scheduling:
+
+1. Run `--preview-only --verbose` and confirm candidate IDs, reasons, credentials, and API errors.
+2. Run `--automated --quiet` while write approval remains disabled and confirm discovery-only behavior.
+3. Enable `unattended.allow_jira_writes` and add `--allow-jira-writes`.
+4. Use a non-production Jira project or test ADO items for the first controlled write test.
+5. Verify the ledger, run state, audit JSON, and logs after the run.
+
+The app does not create a Windows scheduled task. A later Task Scheduler setup can use the full path to `clean_ado_to_jira_sync.py`, run it with the virtual environment Python, and set the working directory to the `ADO to JIRA` folder. Do not enable `--allow-jira-writes` until manual preview/testing succeeds.
+
+The unattended settings are also available under **6. Settings & Configuration** > **8. Configure Unattended Monitoring**:
+
+- View and enable/disable unattended Jira writes
+- Require typed `ENABLE` confirmation before enabling writes
+- View and change the stale-lock timeout
+
+The UI change is stored in `config.json`. Scheduled execution still requires the matching `--allow-jira-writes` CLI flag; the UI setting alone does not permit Jira writes.
 
 ## Security guidance
 

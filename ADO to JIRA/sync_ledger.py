@@ -62,6 +62,86 @@ class SyncLedger:
             )
             """
         )
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS grouped_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_org TEXT NOT NULL,
+                project_key TEXT NOT NULL,
+                work_item_id TEXT NOT NULL,
+                jira_issue_key TEXT NOT NULL,
+                marker TEXT NOT NULL,
+                category TEXT NOT NULL,
+                time_window TEXT NOT NULL,
+                status TEXT NOT NULL,
+                target_id TEXT,
+                details_json TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (
+                    source_org, project_key, work_item_id,
+                    jira_issue_key, marker
+                )
+            )
+            """
+        )
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS event_comment_mappings (
+                source_org TEXT NOT NULL,
+                project_key TEXT NOT NULL,
+                work_item_id TEXT NOT NULL,
+                jira_issue_key TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                source_id TEXT NOT NULL,
+                group_marker TEXT NOT NULL,
+                status TEXT NOT NULL,
+                target_id TEXT,
+                details_json TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (
+                    source_org, project_key, work_item_id,
+                    jira_issue_key, event_type, source_id, group_marker
+                )
+            )
+            """
+        )
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS matching_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                source_org TEXT NOT NULL,
+                ado_project TEXT NOT NULL,
+                work_item_id TEXT NOT NULL,
+                jira_issue_key TEXT,
+                decision TEXT NOT NULL,
+                authoritative_reference TEXT NOT NULL,
+                candidates_json TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        self.connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS jira_creation_claims (
+                source_org TEXT NOT NULL,
+                ado_project TEXT NOT NULL,
+                work_item_id TEXT NOT NULL,
+                jira_project TEXT NOT NULL,
+                durable_marker TEXT NOT NULL,
+                status TEXT NOT NULL,
+                jira_issue_key TEXT,
+                run_id TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (
+                    source_org, ado_project, work_item_id, jira_project
+                )
+            )
+            """
+        )
         self.connection.commit()
 
     def get_created_issue(self, source_org, work_item_id, project_key):
@@ -73,6 +153,119 @@ class SyncLedger:
             (source_org, str(work_item_id), project_key),
         ).fetchone()
         return dict(row) if row is not None else None
+
+    def record_matching_decision(
+        self,
+        run_id,
+        source_org,
+        ado_project,
+        work_item_id,
+        jira_issue_key,
+        decision,
+        authoritative_reference,
+        candidates=None,
+        details=None,
+    ):
+        self.connection.execute(
+            """
+            INSERT INTO matching_decisions (
+                run_id, source_org, ado_project, work_item_id, jira_issue_key,
+                decision, authoritative_reference, candidates_json,
+                details_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                source_org,
+                ado_project,
+                str(work_item_id),
+                jira_issue_key,
+                decision,
+                authoritative_reference,
+                json.dumps(candidates or [], ensure_ascii=False),
+                json.dumps(details or {}, ensure_ascii=False, default=str),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        self.connection.commit()
+
+    def set_creation_claim(
+        self,
+        source_org,
+        ado_project,
+        work_item_id,
+        jira_project,
+        durable_marker,
+        status,
+        jira_issue_key=None,
+        run_id="",
+    ):
+        self.connection.execute(
+            """
+            INSERT INTO jira_creation_claims (
+                source_org, ado_project, work_item_id, jira_project,
+                durable_marker, status, jira_issue_key, run_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (
+                source_org, ado_project, work_item_id, jira_project
+            ) DO UPDATE SET
+                durable_marker = excluded.durable_marker,
+                status = excluded.status,
+                jira_issue_key = excluded.jira_issue_key,
+                run_id = excluded.run_id,
+                updated_at = excluded.updated_at
+            """,
+            (
+                source_org,
+                ado_project,
+                str(work_item_id),
+                jira_project,
+                durable_marker,
+                status,
+                jira_issue_key,
+                run_id,
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        self.connection.commit()
+
+    def get_creation_claim(
+        self,
+        source_org,
+        ado_project,
+        work_item_id,
+        jira_project,
+    ):
+        row = self.connection.execute(
+            """
+            SELECT * FROM jira_creation_claims
+            WHERE source_org = ? AND ado_project = ? AND work_item_id = ?
+              AND jira_project = ?
+            """,
+            (
+                source_org,
+                ado_project,
+                str(work_item_id),
+                jira_project,
+            ),
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_synchronized_work_items(self, source_org, project_key=None):
+        where = "WHERE source_org = ?"
+        parameters = [source_org]
+        if project_key:
+            where += " AND project_key = ?"
+            parameters.append(project_key)
+        rows = self.connection.execute(
+            f"""
+            SELECT work_item_id, project_key, jira_issue_key
+            FROM created_issues
+            {where}
+            """,
+            parameters,
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def save_created_issue(
         self, source_org, work_item_id, project_key, jira_issue_key, marker
@@ -98,6 +291,33 @@ class SyncLedger:
         )
         self.connection.commit()
 
+    def save_verified_mapping(
+        self,
+        source_org,
+        work_item_id,
+        project_key,
+        jira_issue_key,
+        marker,
+    ):
+        existing = self.get_created_issue(
+            source_org,
+            work_item_id,
+            project_key,
+        )
+        if existing and existing["jira_issue_key"] != jira_issue_key:
+            raise RuntimeError(
+                f"Conflicting Jira mapping for ADO {source_org}/{work_item_id}: "
+                f"ledger has {existing['jira_issue_key']} but found "
+                f"{jira_issue_key}."
+            )
+        self.save_created_issue(
+            source_org,
+            work_item_id,
+            project_key,
+            jira_issue_key,
+            marker,
+        )
+
     def delete_created_issue(
         self, source_org, work_item_id, project_key, jira_issue_key
     ):
@@ -108,6 +328,126 @@ class SyncLedger:
               AND jira_issue_key = ?
             """,
             (source_org, str(work_item_id), project_key, jira_issue_key),
+        )
+        self.connection.commit()
+
+    def get_grouped_comment(
+        self, source_org, project_key, work_item_id, jira_issue_key, marker
+    ):
+        row = self.connection.execute(
+            """
+            SELECT * FROM grouped_comments
+            WHERE source_org = ? AND project_key = ? AND work_item_id = ?
+              AND jira_issue_key = ? AND marker = ?
+            """,
+            (
+                source_org,
+                project_key,
+                str(work_item_id),
+                jira_issue_key,
+                marker,
+            ),
+        ).fetchone()
+        if row is None:
+            return None
+        group = dict(row)
+        group["details"] = json.loads(group.pop("details_json"))
+        return group
+
+    def complete_grouped_comment(
+        self,
+        source_org,
+        project_key,
+        work_item_id,
+        jira_issue_key,
+        marker,
+        category,
+        time_window,
+        status,
+        target_id=None,
+        details=None,
+        run_id="",
+    ):
+        now = datetime.now(timezone.utc).isoformat()
+        self.connection.execute(
+            """
+            INSERT INTO grouped_comments (
+                source_org, project_key, work_item_id, jira_issue_key, marker,
+                category, time_window, status, target_id, details_json, run_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (
+                source_org, project_key, work_item_id, jira_issue_key, marker
+            ) DO UPDATE SET
+                category = excluded.category,
+                time_window = excluded.time_window,
+                status = excluded.status,
+                target_id = excluded.target_id,
+                details_json = excluded.details_json,
+                run_id = excluded.run_id,
+                updated_at = excluded.updated_at
+            """,
+            (
+                source_org,
+                project_key,
+                str(work_item_id),
+                jira_issue_key,
+                marker,
+                category,
+                time_window,
+                status,
+                target_id,
+                json.dumps(details or {}, ensure_ascii=False, default=str),
+                run_id,
+                now,
+            ),
+        )
+        self.connection.commit()
+
+    def map_group_event(
+        self,
+        source_org,
+        project_key,
+        work_item_id,
+        jira_issue_key,
+        event_type,
+        source_id,
+        group_marker,
+        status,
+        target_id=None,
+        details=None,
+        run_id="",
+    ):
+        self.connection.execute(
+            """
+            INSERT INTO event_comment_mappings (
+                source_org, project_key, work_item_id, jira_issue_key,
+                event_type, source_id, group_marker, status, target_id,
+                details_json, run_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (
+                source_org, project_key, work_item_id, jira_issue_key,
+                event_type, source_id, group_marker
+            ) DO UPDATE SET
+                status = excluded.status,
+                target_id = excluded.target_id,
+                details_json = excluded.details_json,
+                run_id = excluded.run_id,
+                updated_at = excluded.updated_at
+            """,
+            (
+                source_org,
+                project_key,
+                str(work_item_id),
+                jira_issue_key,
+                event_type,
+                str(source_id),
+                group_marker,
+                status,
+                target_id,
+                json.dumps(details or {}, ensure_ascii=False, default=str),
+                run_id,
+                datetime.now(timezone.utc).isoformat(),
+            ),
         )
         self.connection.commit()
 

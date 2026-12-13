@@ -4,6 +4,38 @@ Notable user-visible changes are recorded here for each release.
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-12
+
+### Added
+
+- Numbered command-line main menu with settings, help, recent results, bulk synchronization, and queue discovery.
+- Bulk ADO work-item synchronization with comma-separated IDs and text-file input.
+- Read-only ADO support queue discovery using WIQL rules, assignments, tags, synchronized items, checkpoints, and duplicate removal.
+- Interactive support-queue rule builder and project discovery from configured Azure DevOps organizations.
+- Case-insensitive assignment/tag matching with limited `*` wildcard patterns.
+- A UI status check for support queue rules, credentials, organization/project scopes, and read-only test discovery.
+- Support for opening local activity logs after queue or recent-sync errors.
+- Intelligent Jira update grouping for comments, status, priority, field changes, attachments, and critical events.
+- Ledger mappings for grouped comments and event-to-comment relationships.
+- Jira ticket matching by ledger mapping and authoritative ADO label/source URL, including ambiguity and interrupted-creation recovery.
+- Direct Azure DevOps work-item URLs in creation, reuse, synchronization, and bulk summary output.
+- Unattended CLI preview and automated monitoring modes for Windows Task Scheduler or later VM/server deployment.
+- Execution locking with stale-lock recovery and meaningful process exit codes.
+- Explicit unattended Jira write approval in both configuration and the command line.
+- Attachment size range-GET fallback after HEAD 401/403 or unsupported HEAD responses.
+
+### Changed
+
+- Intelligent update grouping is enabled by default for manual runs and merges status, priority, and technical-field updates for the same work item.
+- Normal application startup checks Git and pip updates while preserving local tracked files.
+- Existing local configuration files remain supported through optional configuration defaults.
+
+### Fixed
+
+- Startup now loads configuration before presenting the target prompt and no longer repeats the historical `RUNTIME.config` startup loop.
+- Conflicting Jira mappings are not silently overwritten.
+- Scheduled preview, write, overlap, interruption, and stale-lock behavior is covered by offline tests.
+
 ## [1.3.0] - 2026-12-11
 
 ### Changed
