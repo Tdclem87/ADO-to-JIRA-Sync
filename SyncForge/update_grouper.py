@@ -60,7 +60,7 @@ def _event_marker(source_org, project, work_item_id, category, window, source_ev
         separators=(",", ":"),
     )
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
-    return f"[ADO_TO_JIRA_GROUP:{digest}]"
+    return f"[SYNCFORGE_GROUP:{digest}]"
 
 
 def classify_field(field_update, config):

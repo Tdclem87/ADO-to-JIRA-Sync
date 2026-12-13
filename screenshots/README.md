@@ -1,6 +1,6 @@
 # Application Screenshots
 
-Store screenshots of the Azure DevOps to Jira Sync application in this folder.
+Store screenshots of the SyncForge application in this folder.
 
 Current-version screenshots (sanitized SVG examples):
 
