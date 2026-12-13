@@ -1,7 +1,7 @@
-$scriptName = "clean_ado_to_jira_sync.py"
+$scriptName = "syncforge.py"
 
 Set-Location $PSScriptRoot
-$updaterPath = Join-Path $PSScriptRoot "Update.ps1"
+$updaterPath = Join-Path $PSScriptRoot "Update SyncForge.ps1"
 try {
     & $updaterPath
 } catch {
@@ -50,7 +50,7 @@ if ($installedRequirementsHash -ne $requirementsHash) {
 }
 
 Write-Host ""
-Write-Host "===== Azure DevOps to Jira Sync =====" -ForegroundColor Green
+Write-Host "===== SyncForge =====" -ForegroundColor Green
 Write-Host "Using Python: $pythonPath"
 Write-Host ""
 & $pythonPath $scriptName

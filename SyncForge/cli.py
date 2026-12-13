@@ -22,7 +22,7 @@ from run_lock import ExecutionLock
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="ADO-to-JIRA-Sync",
+        description="SyncForge",
     )
     parser.add_argument(
         "--preview-only",
@@ -139,12 +139,12 @@ def main(argv=None):
                 RUNTIME.config.unattended.get("lock_stale_seconds", 86400)
             )
             lock = ExecutionLock(
-                LEDGER_PATH.with_name("ado_to_jira_sync.lock"),
+                LEDGER_PATH.with_name("syncforge.lock"),
                 stale_seconds=stale_seconds,
             )
             if lock.acquire() is None:
                 print(
-                    "Another ADO-to-JIRA-Sync unattended run is active.",
+                    "Another SyncForge unattended run is active.",
                     file=sys.stderr,
                 )
                 return 2

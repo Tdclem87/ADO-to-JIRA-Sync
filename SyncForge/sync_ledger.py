@@ -331,6 +331,12 @@ class SyncLedger:
         )
         self.connection.commit()
 
+    def _legacy_grouped_marker(self, marker):
+        """Derive the legacy ADO_TO_JIRA_GROUP marker from a SYNCFORGE_GROUP marker."""
+        if "SYNCFORGE_GROUP" in marker:
+            return marker.replace("SYNCFORGE_GROUP", "ADO_TO_JIRA_GROUP")
+        return None
+
     def get_grouped_comment(
         self, source_org, project_key, work_item_id, jira_issue_key, marker
     ):
@@ -348,6 +354,25 @@ class SyncLedger:
                 marker,
             ),
         ).fetchone()
+        if row is None:
+            # Backward compatibility: look up legacy ADO_TO_JIRA_GROUP markers
+            # written by prior versions before the SyncForge rebrand.
+            legacy_marker = self._legacy_grouped_marker(marker)
+            if legacy_marker:
+                row = self.connection.execute(
+                    """
+                    SELECT * FROM grouped_comments
+                    WHERE source_org = ? AND project_key = ? AND work_item_id = ?
+                      AND jira_issue_key = ? AND marker = ?
+                    """,
+                    (
+                        source_org,
+                        project_key,
+                        str(work_item_id),
+                        jira_issue_key,
+                        legacy_marker,
+                    ),
+                ).fetchone()
         if row is None:
             return None
         group = dict(row)

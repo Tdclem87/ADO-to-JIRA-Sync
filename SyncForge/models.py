@@ -30,7 +30,7 @@ class RuntimeState:
     ledger: Any = None
     run_state: dict[str, Any] = field(default_factory=dict)
     logger: logging.Logger = field(
-        default_factory=lambda: logging.getLogger("ado_to_jira_sync")
+        default_factory=lambda: logging.getLogger("syncforge")
     )
 
 

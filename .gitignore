@@ -2,13 +2,13 @@
 .env
 .env.*
 *.env
-ADO to JIRA/config.json
-ADO to JIRA/logs/
-ADO to JIRA/run_state.json
-ADO to JIRA/audit/
-ADO to JIRA/*.sqlite3
-ADO to JIRA/*.sqlite3-shm
-ADO to JIRA/*.sqlite3-wal
+SyncForge/config.json
+SyncForge/logs/
+SyncForge/run_state.json
+SyncForge/audit/
+SyncForge/*.sqlite3
+SyncForge/*.sqlite3-shm
+SyncForge/*.sqlite3-wal
 
 # Generated output
 *.csv
@@ -23,4 +23,4 @@ __pycache__/
 
 # Local working and archived copies
 archive/
-ADO to JIRA/ado_to_jira_sync.py
+SyncForge/ado_to_jira_sync.py

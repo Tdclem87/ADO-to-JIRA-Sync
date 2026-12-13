@@ -65,7 +65,7 @@ def _event_marker(event_type, source_org, work_item_id, source_id):
         separators=(",", ":"),
     )
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
-    return f"[ADO_TO_JIRA_{event_type.upper()}:{digest}]"
+    return f"[SYNCFORGE_{event_type.upper()}:{digest}]"
 
 
 def _comment_source_id(comment):
@@ -2349,6 +2349,13 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                     )
 
                 body = render_group(group, format_timestamp=format_ado_timestamp)
+                # Include the legacy marker so Jira-side reconciliation also
+                # recognizes comments posted before the SyncForge rebrand.
+                legacy_group_marker = (
+                    marker.replace("SYNCFORGE_GROUP", "ADO_TO_JIRA_GROUP")
+                    if "SYNCFORGE_GROUP" in marker
+                    else None
+                )
                 try:
                     target_comment, outcome = _post_or_reconcile_comment(
                         jira_issue_key,
@@ -2357,7 +2364,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                         attachment_links,
                         jira_api_token,
                         marker,
-                        legacy_text=None,
+                        legacy_text=legacy_group_marker,
                     )
                     target_id = target_comment.get("id") if target_comment else None
                     mapping_status = "reconciled" if outcome == "reconciled" else "posted"
@@ -2603,7 +2610,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
         changed_date = work_item_status["changed_date"]
         source_id = f"{work_item_status['state']}:{changed_date}"
         legacy_marker = (
-            f"[ADO_TO_JIRA_STATE:{work_item_status['work_item_id']}:"
+            f"[SYNCFORGE_STATE:{work_item_status['work_item_id']}:"
             f"{work_item_status['state']}:{changed_date}]"
         )
         marker = _event_marker(
@@ -2744,7 +2751,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
         source_org = work_item_by_id[field_update["work_item_id"]]["organization_url"]
         source_id = str(field_update["revision"])
         legacy_marker = (
-            f"[ADO_TO_JIRA_FIELDS:{field_update['work_item_id']}:"
+            f"[SYNCFORGE_FIELDS:{field_update['work_item_id']}:"
             f"{field_update['revision']}]"
         )
         marker = _event_marker(
@@ -2889,7 +2896,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
     linked_attachment_count = 0
     if fallback_links:
         link_header = "Attachments not uploaded"
-        legacy_link_header = "[ADO_TO_JIRA_LINKS] Attachments not uploaded"
+        legacy_link_header = "[SYNCFORGE_LINKS] Attachments not uploaded"
         link_body = (
             "These Azure DevOps attachments exceeded the configured upload limit "
             "and were stored as links instead."

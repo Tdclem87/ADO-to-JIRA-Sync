@@ -1,7 +1,7 @@
 @echo off
 setlocal
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Update.ps1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0Update SyncForge.ps1"
 set "RESULT=%ERRORLEVEL%"
 
 echo.

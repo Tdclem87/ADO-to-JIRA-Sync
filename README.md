@@ -1,4 +1,4 @@
-# Azure DevOps to Jira Sync
+# SyncForge
 
 This project copies Azure DevOps work item comments and attachments into Jira issues.
 
@@ -6,7 +6,7 @@ This project copies Azure DevOps work item comments and attachments into Jira is
 
 This repo is intentionally split into public-safe and local-only files:
 
-- `clean_ado_to_jira_sync.py` - launcher-compatible CLI entry point
+- `syncforge.py` - launcher-compatible CLI entry point
 - `cli.py` - command-line startup and top-level error handling
 - `config.py` - configuration, first-run setup, logging, and run-state persistence
 - `ado_client.py` and `jira_client.py` - Azure DevOps and Jira API operations
@@ -19,9 +19,9 @@ This repo is intentionally split into public-safe and local-only files:
 - `run_lock.py` - unattended execution locking and stale-lock recovery
 - `config.example.json` - example configuration template
 - `README.md` - public documentation
-- `Run ADO to Jira Sync.cmd` - Windows launcher and Command Prompt fallback
-- `ADO to Jira Sync.ps1` - preferred persistent PowerShell launcher
-- `Update ADO to Jira Sync.cmd` and `Update.ps1` - update a checkout without replacing local configuration or runtime data
+- `Run SyncForge.cmd` - Windows launcher and Command Prompt fallback
+- `SyncForge.ps1` - preferred persistent PowerShell launcher
+- `Update SyncForge.cmd` and `Update SyncForge.ps1` - update a checkout without replacing local configuration or runtime data
 - `VERSION` - current application version
 - `CHANGELOG.md` - user-visible changes by release
 - `config.json` - local configuration file with your actual org URLs and Jira email
@@ -38,12 +38,12 @@ Keep the local working script and local config file off Git. The public repo sho
 
 ## Install
 
-On Windows, double-click [`Run ADO to Jira Sync.cmd`](./ADO%20to%20JIRA/Run%20ADO%20to%20Jira%20Sync.cmd). The launcher creates a local Python environment, checks for pip updates at startup, and installs the required packages automatically on first start or when `requirements.txt` changes. If the pip update check fails, the launcher warns and continues; a failed requirements install is retried at the next start. You do not need to run a package-install command. Python 3.9 or newer must be installed.
+On Windows, double-click [`Run SyncForge.cmd`](./SyncForge/Run%20SyncForge.cmd). The launcher creates a local Python environment, checks for pip updates at startup, and installs the required packages automatically on first start or when `requirements.txt` changes. If the pip update check fails, the launcher warns and continues; a failed requirements install is retried at the next start. You do not need to run a package-install command. Python 3.9 or newer must be installed.
 
 Run the offline regression tests from the repository root with:
 
 ```powershell
-python -m unittest discover -s ".\ADO to JIRA\tests"
+python -m unittest discover -s ".\SyncForge\tests"
 ```
 
 ## What the sync does
@@ -210,21 +210,21 @@ Never put tokens directly in the script, `config.json`, or Git.
 From the folder containing the script:
 
 ```powershell
-python clean_ado_to_jira_sync.py
+python syncforge.py
 ```
 
-This direct command assumes its Python environment already has the packages listed in `requirements.txt`. For normal Windows use, launch with `Run ADO to Jira Sync.cmd` so the environment and packages are set up automatically.
+This direct command assumes its Python environment already has the packages listed in `requirements.txt`. For normal Windows use, launch with `Run SyncForge.cmd` so the environment and packages are set up automatically.
 
 ### Use the automatic Windows launcher
 
-Double-click `Run ADO to Jira Sync.cmd` to launch the application. The launcher checks for updates automatically before the first sync run when Windows PowerShell is available, and falls back to a Command Prompt loop if it is not. The fallback displays that it skipped the update check. It:
+Double-click `Run SyncForge.cmd` to launch the application. The launcher checks for updates automatically before the first sync run when Windows PowerShell is available, and falls back to a Command Prompt loop if it is not. The fallback displays that it skipped the update check. It:
 
 - uses `powershell.exe` when it is available
 - fast-forwards the current Git branch when updates are available and tracked files have no local edits
 - attempts to update pip at startup and warns if that optional update fails
 - creates and uses the repository virtual environment at `.venv\Scripts\python.exe`
 - installs requirements automatically on first use, after a requirements change, or after an incomplete install
-- uses the shared `clean_ado_to_jira_sync.py` script
+- uses the shared `syncforge.py` script
 - keeps the console open after each run
 - automatically starts the first prompt again after the run finishes
 - preserves the previous run's console history instead of clearing the screen
@@ -232,7 +232,7 @@ Double-click `Run ADO to Jira Sync.cmd` to launch the application. The launcher 
 You can also start it from PowerShell or Command Prompt:
 
 ```powershell
-& ".\Run ADO to Jira Sync.cmd"
+& ".\Run SyncForge.cmd"
 ```
 
 The launcher does not contain credentials. Tokens continue to come from Windows environment variables.
@@ -476,13 +476,13 @@ The application supports a non-interactive command-line mode for Windows Task Sc
 Preview-only discovery (recommended for initial testing):
 
 ```powershell
-py ".\ADO to JIRA\clean_ado_to_jira_sync.py" --preview-only --verbose
+py ".\SyncForge\syncforge.py" --preview-only --verbose
 ```
 
 Automated discovery without Jira writes:
 
 ```powershell
-py ".\ADO to JIRA\clean_ado_to_jira_sync.py" --automated --verbose
+py ".\SyncForge\syncforge.py" --automated --verbose
 ```
 
 Automated Jira writes require both command-line approval and configuration approval:
@@ -497,12 +497,12 @@ Automated Jira writes require both command-line approval and configuration appro
 Then run:
 
 ```powershell
-py ".\ADO to JIRA\clean_ado_to_jira_sync.py" --automated --allow-jira-writes --quiet
+py ".\SyncForge\syncforge.py" --automated --allow-jira-writes --quiet
 ```
 
 `--config C:\path\config.json` selects an alternate configuration. `--preview-only` always disables Jira writes even if automation settings permit writes. Exit codes are `0` for success, `1` for failure, `2` for an overlapping active run, and `130` for interruption.
 
-The unattended lock is stored beside `sync_ledger.sqlite3` as `ado_to_jira_sync.lock`. It records PID and start time. A live PID prevents overlap; stale or unknown lock records are recovered after the configured stale timeout.
+The unattended lock is stored beside `sync_ledger.sqlite3` as `syncforge.lock`. It records PID and start time. A live PID prevents overlap; stale or unknown lock records are recovered after the configured stale timeout.
 
 Test manually before scheduling:
 
@@ -512,7 +512,7 @@ Test manually before scheduling:
 4. Use a non-production Jira project or test ADO items for the first controlled write test.
 5. Verify the ledger, run state, audit JSON, and logs after the run.
 
-The app does not create a Windows scheduled task. A later Task Scheduler setup can use the full path to `clean_ado_to_jira_sync.py`, run it with the virtual environment Python, and set the working directory to the `ADO to JIRA` folder. Do not enable `--allow-jira-writes` until manual preview/testing succeeds.
+The app does not create a Windows scheduled task. A later Task Scheduler setup can use the full path to `syncforge.py`, run it with the virtual environment Python, and set the working directory to the `SyncForge` folder. Do not enable `--allow-jira-writes` until manual preview/testing succeeds.
 
 The unattended settings are also available under **6. Settings & Configuration** > **8. Configure Unattended Monitoring**:
 
@@ -530,12 +530,43 @@ The UI change is stored in `config.json`. Scheduled execution still requires the
 - Rotate any credential that may have been exposed.
 - Review the preflight and destination Jira issue before answering `y` or `yes` to post the sync.
 
+## Migrating from ADO-to-JIRA-Sync to SyncForge
+
+The application was rebranded from "ADO-to-JIRA-Sync" to "SyncForge" in version 1.5.0. Your existing configuration and synchronization history are preserved — you only need to move your local data files into the new `SyncForge` folder.
+
+### Files to move
+
+Copy (do not move, so you keep a backup) the following from the old `ADO to JIRA` folder into the new `SyncForge` folder:
+
+| File/folder | Contents |
+|-------------|----------|
+| `config.json` | Your organization URLs, Jira settings, and issue-type mappings |
+| `sync_ledger.sqlite3` (+ `.shm`, `.wal`) | Your synchronization ledger and Jira ticket mappings |
+| `queue_checkpoints.json` | Support queue discovery checkpoints |
+| `audit/` | Historical sync audit exports |
+| `logs/` | Historical activity logs |
+| `run_state.json` | Last run state |
+| `work_item_comments.csv` | Exported comment history |
+
+No file contents need to be edited. `config.json`, environment variables (`JIRA_API_TOKEN`, `AZDO_<PREFIX>_PAT`), and durable Jira labels (`ado-<prefix>-<work-item-id>`) are unchanged.
+
+### What happens after migration
+
+- `Run SyncForge.cmd` reads `SyncForge/config.json` and `SyncForge/sync_ledger.sqlite3`.
+- Existing Jira ticket mappings and sync history remain valid — no tickets are recreated.
+- New sync comments use `[SYNCFORGE_...]` markers, but existing comments with `[ADO_TO_JIRA_...]` markers are still recognized for reconciliation, so no duplicate comments are posted.
+
+### What you need to update
+
+- Any Windows scheduled tasks or shortcuts pointing to `.\ADO to JIRA\clean_ado_to_jira_sync.py` must point to `.\SyncForge\syncforge.py`.
+- The launcher scripts are now `Run SyncForge.cmd` / `SyncForge.ps1` and `Update SyncForge.cmd` / `Update SyncForge.ps1`.
+
 ## Updating the app
 
-When you start `Run ADO to Jira Sync.cmd`, it checks for updates before showing the first sync prompt. The console reports whether it is checking, updated, already current, or continuing after an update error. You do not need to run the updater separately. To check manually, run `ADO to JIRA/Update ADO to Jira Sync.cmd`.
+When you start `Run SyncForge.cmd`, it checks for updates before showing the first sync prompt. The console reports whether it is checking, updated, already current, or continuing after an update error. You do not need to run the updater separately. To check manually, run `SyncForge/Update SyncForge.cmd`.
 
 The updater uses Git to fast-forward the current branch. It will not update if tracked files have local edits, and it never resets or stashes files. Resolve or commit those edits, then start the launcher again. Ignored configuration, logs, run state, and generated CSV files are not replaced.
 
-The launcher runs the shared `clean_ado_to_jira_sync.py` file, so updates apply to everyone rather than being shadowed by a private `ado_to_jira_sync.py` copy. It creates `.venv`, attempts to update pip at each start, and installs dependencies independently of Git, so a downloaded source folder can still install its packages automatically. The PowerShell launcher refreshes requirements when they change or a previous install did not complete; the Command Prompt fallback checks requirements at each start. A failed requirements install is retried at the next launcher start.
+The launcher runs the shared `syncforge.py` file, so updates apply to everyone rather than being shadowed by a private `syncforge.py` copy. It creates `.venv`, attempts to update pip at each start, and installs dependencies independently of Git, so a downloaded source folder can still install its packages automatically. The PowerShell launcher refreshes requirements when they change or a previous install did not complete; the Command Prompt fallback checks requirements at each start. A failed requirements install is retried at the next launcher start.
 
 Git is required for update checks. If the check fails, the launcher displays a warning and continues with the current files. If Windows PowerShell is unavailable, the Command Prompt fallback displays that it skipped the update check and installs requirements automatically. Python is needed to create the app environment and run the sync.

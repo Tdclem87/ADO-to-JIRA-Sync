@@ -37,8 +37,8 @@ MAIN_MENU = (
 
 
 def print_main_menu():
-    print("\nADO-to-JIRA-Sync")
-    print("================")
+    print("\nSyncForge")
+    print("=========")
     for number, label in MAIN_MENU:
         print(f"{number}. {label}")
     print()
@@ -528,7 +528,7 @@ def run_main_menu(run_sync):
             elif selection == "7":
                 help_menu()
             elif selection == "0":
-                print("Exiting ADO-to-JIRA-Sync.")
+                print("Exiting SyncForge.")
                 return
         except KeyboardInterrupt:
             print("\nOperation cancelled. Returning to the main menu.")

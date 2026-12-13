@@ -1822,7 +1822,7 @@ class SyncLedgerTests(unittest.TestCase):
                 Path(temporary_directory) / "sync.sqlite3",
                 Path(temporary_directory) / "audit",
             )
-            marker = "[ADO_TO_JIRA_GROUP:test]"
+            marker = "[SYNCFORGE_GROUP:test]"
             ledger.complete_grouped_comment(
                 "https://dev.azure.com/mbsd",
                 "MBSD",
@@ -1865,6 +1865,86 @@ class SyncLedgerTests(unittest.TestCase):
         self.assertEqual(group["target_id"], "comment-1")
         self.assertEqual(mapping["status"], "posted")
         self.assertEqual(mapping["target_id"], "comment-1")
+
+    def test_get_grouped_comment_recognizes_legacy_marker(self):
+        """Legacy ADO_TO_JIRA_GROUP markers remain recognizable after rebrand."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            ledger = SyncLedger(
+                Path(temporary_directory) / "sync.sqlite3",
+                Path(temporary_directory) / "audit",
+            )
+            # Simulate a row written by a pre-rebrand version.
+            ledger.connection.execute(
+                """
+                INSERT INTO grouped_comments (
+                    source_org, project_key, work_item_id, jira_issue_key,
+                    marker, category, time_window, status, target_id,
+                    details_json, run_id, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "https://dev.azure.com/mbsd",
+                    "MBSD",
+                    510626,
+                    "MBSD-123",
+                    "[ADO_TO_JIRA_GROUP:legacy-digest]",
+                    "engineering_comments",
+                    "2026-12-12T10:00:00+00:00",
+                    "posted",
+                    "comment-legacy",
+                    json.dumps({"source_events": []}),
+                    "run-old",
+                    "2026-12-12T10:00:00+00:00",
+                ),
+            )
+            ledger.connection.commit()
+
+            # Lookup using the new SYNCFORGE_GROUP marker format must still find it.
+            group = ledger.get_grouped_comment(
+                "https://dev.azure.com/mbsd",
+                "MBSD",
+                510626,
+                "MBSD-123",
+                "[SYNCFORGE_GROUP:legacy-digest]",
+            )
+            ledger.close()
+
+        self.assertIsNotNone(group)
+        self.assertEqual(group["status"], "posted")
+        self.assertEqual(group["target_id"], "comment-legacy")
+
+    def test_get_grouped_comment_new_marker_only(self):
+        """New SYNCFORGE_GROUP markers are stored and retrieved as written."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            ledger = SyncLedger(
+                Path(temporary_directory) / "sync.sqlite3",
+                Path(temporary_directory) / "audit",
+            )
+            ledger.complete_grouped_comment(
+                "https://dev.azure.com/mbsd",
+                "MBSD",
+                510626,
+                "MBSD-123",
+                "[SYNCFORGE_GROUP:new-digest]",
+                "engineering_comments",
+                "2026-12-12T10:00:00+00:00",
+                "posted",
+                target_id="comment-new",
+                details={"source_events": []},
+                run_id="run-new",
+            )
+            group = ledger.get_grouped_comment(
+                "https://dev.azure.com/mbsd",
+                "MBSD",
+                510626,
+                "MBSD-123",
+                "[SYNCFORGE_GROUP:new-digest]",
+            )
+            ledger.close()
+
+        self.assertIsNotNone(group)
+        self.assertEqual(group["status"], "posted")
+        self.assertEqual(group["target_id"], "comment-new")
 
     def test_created_issue_mapping_is_persisted_by_source_identity(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -2044,7 +2124,7 @@ class SyncLedgerTests(unittest.TestCase):
                 "Changed by: K. Melisa\n\nUpdated fields:\nColumn: Old -> New",
                 [],
                 "jira-token",
-                sync_marker="[ADO_TO_JIRA_FIELDS:abc123]",
+                sync_marker="[SYNCFORGE_FIELDS:abc123]",
             )
 
         content = session.post.call_args.kwargs["json"]["body"]["content"]
@@ -2061,12 +2141,12 @@ class SyncLedgerTests(unittest.TestCase):
         self.assertIn("Work item: 523291", metadata["text"])
         self.assertEqual(metadata["marks"][0]["attrs"]["color"], "#6B778C")
         self.assertNotIn(
-            "ADO_TO_JIRA",
+            "SYNCFORGE",
             "".join(item.get("text", "") for item in content[0]["content"]),
         )
         footer = content[-1]["content"][0]
         self.assertEqual(
-            footer["text"], "Sync reference: ADO_TO_JIRA_FIELDS:abc123"
+            footer["text"], "Sync reference: SYNCFORGE_FIELDS:abc123"
         )
         self.assertEqual(footer["marks"][0]["type"], "textColor")
         self.assertEqual(footer["marks"][0]["attrs"]["color"], "#6B778C")
@@ -2099,7 +2179,7 @@ class SyncLedgerTests(unittest.TestCase):
                     "Updated field: Old -> New",
                     [],
                     "jira-token",
-                    sync_marker="[ADO_TO_JIRA_FIELDS:abc123]",
+                    sync_marker="[SYNCFORGE_FIELDS:abc123]",
                 )
 
         self.assertIn("Comment body is not valid!", str(raised.exception))
@@ -2131,7 +2211,7 @@ class SyncLedgerTests(unittest.TestCase):
                         "content": [
                             {
                                 "type": "text",
-                                "text": "Sync reference: ADO_TO_JIRA_FIELDS:new-marker",
+                                "text": "Sync reference: SYNCFORGE_FIELDS:new-marker",
                             }
                         ],
                     },
@@ -2148,7 +2228,7 @@ class SyncLedgerTests(unittest.TestCase):
                         "content": [
                             {
                                 "type": "text",
-                                "text": "[ADO_TO_JIRA_FIELDS:523291:26]",
+                                "text": "[SYNCFORGE_FIELDS:523291:26]",
                             }
                         ],
                     }
@@ -2158,16 +2238,16 @@ class SyncLedgerTests(unittest.TestCase):
 
         markerless_match = sync_service._find_jira_comment(
             [current_comment],
-            marker="[ADO_TO_JIRA_FIELDS:new-marker]",
+            marker="[SYNCFORGE_FIELDS:new-marker]",
             legacy_text=[
                 jira_comment_matching_text(header, body),
-                "[ADO_TO_JIRA_FIELDS:523291:26]",
+                "[SYNCFORGE_FIELDS:523291:26]",
             ],
         )
         legacy_match = sync_service._find_jira_comment(
             [legacy_comment],
             marker="[new-marker]",
-            legacy_text=["[ADO_TO_JIRA_FIELDS:523291:26]"],
+            legacy_text=["[SYNCFORGE_FIELDS:523291:26]"],
         )
 
         self.assertIs(markerless_match, current_comment)

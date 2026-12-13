@@ -4,6 +4,15 @@ Notable user-visible changes are recorded here for each release.
 
 ## [Unreleased]
 
+### Changed
+
+- Rebranded the application from "ADO-to-JIRA-Sync" to "SyncForge". The app name, launcher header, logger, lock file, sync reference markers, scripts, and documentation now use the SyncForge brand. Product names (Azure DevOps, Jira) and existing configuration/ledger data are unchanged.
+
+### Migration
+
+- Existing installations must copy `config.json`, `sync_ledger.sqlite3`, `queue_checkpoints.json`, `audit/`, `logs/`, `run_state.json`, and `work_item_comments.csv` from the old `ADO to JIRA` folder to the new `SyncForge` folder. No file contents need to be edited; environment variables and durable Jira labels are unchanged.
+- Windows scheduled tasks and shortcuts pointing to `.\ADO to JIRA\clean_ado_to_jira_sync.py` must be updated to `.\SyncForge\syncforge.py`.
+
 ## [1.4.0] - 2026-12-12
 
 ### Added

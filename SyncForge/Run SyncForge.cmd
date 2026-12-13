@@ -4,7 +4,7 @@ pushd "%~dp0"
 
 where powershell.exe >nul 2>&1
 if %errorlevel% equ 0 (
-	powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0ADO to Jira Sync.ps1"
+	powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0SyncForge.ps1"
 	if errorlevel 1 (
 		pause
 		exit /b 1
@@ -13,7 +13,7 @@ if %errorlevel% equ 0 (
 )
 
 echo PowerShell is unavailable; automatic update check skipped.
-set "SCRIPT=clean_ado_to_jira_sync.py"
+set "SCRIPT=syncforge.py"
 set "VENV=%~dp0..\.venv"
 set "PYTHON=%VENV%\Scripts\python.exe"
 if not exist "%PYTHON%" (
@@ -35,7 +35,7 @@ if errorlevel 1 echo WARNING: pip could not be updated; continuing with the inst
 if errorlevel 1 goto setup_failed
 
 echo.
-echo ===== Azure DevOps to Jira Sync =====
+echo ===== SyncForge =====
 echo Starting a new run with %SCRIPT%...
 echo Using Python: %PYTHON%
 echo.
