@@ -36,6 +36,23 @@ ANSI_GREEN = "\033[32m"
 ANSI_RESET = "\033[0m"
 
 
+class NavigationBack(Exception):
+    """Return to the preceding interactive step."""
+
+
+class WorkflowCancelled(Exception):
+    """Return to the main menu without continuing the workflow."""
+
+
+def check_navigation(value):
+    command = value.strip().casefold()
+    if command == "b":
+        raise NavigationBack()
+    if command in {"0", "q"}:
+        raise WorkflowCancelled()
+    return value
+
+
 def print_error(message, stream=None):
     stream = stream or sys.stdout
     if (
@@ -61,13 +78,14 @@ def get_error_input(prompt):
 
 def get_prompt_input(prompt):
     stream = sys.stdout
+    print("B: back | 0 or Q: cancel")
     if (
         os.environ.get("NO_COLOR") is None
         and hasattr(stream, "isatty")
         and stream.isatty()
     ):
         prompt = f"{ANSI_GREEN}{prompt}{ANSI_RESET}"
-    return input(prompt)
+    return check_navigation(input(prompt))
 
 
 class ColoredConsoleFormatter(logging.Formatter):
@@ -171,10 +189,23 @@ def configure_logging():
 
 
 def get_required_input(prompt):
-    value = get_prompt_input(prompt).strip()
-    if not value:
-        raise ValueError(f"{prompt.rstrip(': ')} is required.")
-    return value
+    while True:
+        value = check_navigation(get_prompt_input(prompt)).strip()
+        if value:
+            return value
+        print_error("A value is required. Please try again.")
+
+
+def get_confirmation(prompt, input_func, default=False):
+    while True:
+        value = check_navigation(input_func(prompt)).strip().casefold()
+        if value in {"y", "yes"}:
+            return True
+        if value in {"n", "no"}:
+            return False
+        if not value:
+            return default
+        print_error("Enter yes or no.")
 
 
 def get_required_environment_variable(name):
@@ -611,21 +642,21 @@ def add_queue_monitor_rule():
         "The checkpoint is saved atomically only after discovery succeeds; "
         "failed API queries do not advance it."
     )
-    monitor_changed = get_prompt_input(
-        "Monitor items changed since the discovery checkpoint? (yes/no) [yes]: "
-    ).strip().lower()
-    monitor_changed_since_checkpoint = (
-        monitor_changed not in {"n", "no"}
+    monitor_changed_since_checkpoint = get_confirmation(
+        "Monitor items changed since the discovery checkpoint? (yes/no) [yes]: ",
+        get_prompt_input,
+        default=True,
     )
     print(
         "\nInclude previously synchronized work items causes the monitor "
         "to add items already mapped to Jira if they also match a changed "
         "date, assignment, or tag criterion."
     )
-    include_synchronized = get_prompt_input(
-        "Include previously synchronized work items? (yes/no) [yes]: "
-    ).strip().lower()
-    include_synchronized = include_synchronized not in {"n", "no"}
+    include_synchronized = get_confirmation(
+        "Include previously synchronized work items? (yes/no) [yes]: ",
+        get_prompt_input,
+        default=True,
+    )
 
     rule = {
         "enabled": True,
@@ -723,6 +754,7 @@ def read_console_input_or_function_key(prompt, previous_value=None):
 
     import msvcrt
 
+    print("B: back | 0 or Q: cancel")
     if (
         os.environ.get("NO_COLOR") is None
         and hasattr(sys.stdout, "isatty")
@@ -756,7 +788,7 @@ def read_console_input_or_function_key(prompt, previous_value=None):
             continue
         if character in {"\r", "\n"}:
             print()
-            return "".join(characters).strip()
+            return check_navigation("".join(characters).strip())
         if character == "\x03":
             raise KeyboardInterrupt
         if character == "\b":
@@ -773,25 +805,29 @@ def add_organization_configuration():
     print("\nAdd an Azure DevOps organization for Jira issue matching.")
     print("The Jira project-key prefix maps Jira issues to this Azure DevOps organization.")
     while True:
-        prefix = get_required_input(
-            "Jira project-key prefix (for example NEWORG): "
-        ).upper()
-        if not re.fullmatch(r"[A-Z][A-Z0-9]*", prefix):
-            print_error("Use letters and numbers, starting with a letter.")
-            continue
-        if any(existing.upper() == prefix for existing in RUNTIME.config.ado_configs):
-            print_error(f"The prefix {prefix} is already configured.")
-            continue
-        break
-
-    while True:
-        organization_url = get_required_input(
-            "Azure DevOps organization URL (for example https://dev.azure.com/your-org): "
-        ).rstrip("/")
-        parsed_url = urlparse(organization_url)
-        if parsed_url.scheme in {"http", "https"} and parsed_url.netloc:
+        while True:
+            prefix = get_required_input(
+                "Jira project-key prefix (for example NEWORG): "
+            ).upper()
+            if not re.fullmatch(r"[A-Z][A-Z0-9]*", prefix):
+                print_error("Use letters and numbers, starting with a letter.")
+                continue
+            if any(existing.upper() == prefix for existing in RUNTIME.config.ado_configs):
+                print_error(f"The prefix {prefix} is already configured.")
+                continue
             break
-        print_error("Enter a valid URL beginning with http:// or https://.")
+        try:
+            while True:
+                organization_url = get_required_input(
+                    "Azure DevOps organization URL (for example https://dev.azure.com/your-org): "
+                ).rstrip("/")
+                parsed_url = urlparse(organization_url)
+                if parsed_url.scheme in {"http", "https"} and parsed_url.netloc:
+                    break
+                print_error("Enter a valid URL beginning with http:// or https://.")
+            break
+        except NavigationBack:
+            continue
 
     configuration = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     ado_configs = configuration.setdefault("ado_configs", {})
@@ -865,7 +901,7 @@ def get_sync_target():
         )
         value = read_console_input_or_function_key(
             f"Jira issue key ({valid_prefixes}; F1 README; F2 add organization; "
-            f"F3 changelog; C create ticket; Q discover support queue): ",
+            f"F3 changelog; C create ticket): ",
             previous_value=previous_issue_key,
         )
         if value.upper() == "F1":
@@ -879,8 +915,7 @@ def get_sync_target():
             continue
         if value.upper() == "F4":
             continue
-        if value.upper() == "Q":
-            return {"mode": "queue_review"}
+        check_navigation(value)
         if value.upper() == "C":
             while True:
                 prefix = get_required_input(
@@ -950,44 +985,56 @@ def prompt_for_configuration():
     ado_configs = {}
     while True:
         while True:
-            prefix = read_console_input_or_function_key(
-                "Azure DevOps Jira project-key prefix "
-                "(for example MBSD; F4 to save and continue): "
-            ).strip().upper()
-            if prefix == "F4":
-                if ado_configs:
-                    break
-                print_error("Configure at least one organization before continuing.")
-                continue
-            if not re.fullmatch(r"[A-Z][A-Z0-9]*", prefix):
-                print_error("Use letters and numbers, starting with a letter.")
-                continue
-            if prefix in ado_configs:
-                print_error(f"The prefix {prefix} is already configured.")
-                continue
-            break
-        if prefix == "F4":
-            break
-
-        while True:
-            organization_url = get_required_input(
-                "Azure DevOps organization URL "
-                "(for example https://dev.azure.com/your-org): "
-            ).rstrip("/")
-            parsed_url = urlparse(organization_url)
-            if parsed_url.scheme in {"http", "https"} and parsed_url.netloc:
+            while True:
+                prefix = read_console_input_or_function_key(
+                    "Azure DevOps Jira project-key prefix "
+                    "(for example MBSD; F4 to save and continue): "
+                ).strip().upper()
+                check_navigation(prefix)
+                if prefix == "F4":
+                    if ado_configs:
+                        break
+                    print_error("Configure at least one organization before continuing.")
+                    continue
+                if not re.fullmatch(r"[A-Z][A-Z0-9]*", prefix):
+                    print_error("Use letters and numbers, starting with a letter.")
+                    continue
+                if prefix in ado_configs:
+                    print_error(f"The prefix {prefix} is already configured.")
+                    continue
                 break
-            print_error("Enter a valid URL beginning with http:// or https://.")
-        ado_configs[prefix] = {"organization_url": organization_url}
-        print(
-            f"Added {prefix}. Enter another organization or press F4 "
-            "to save and continue."
-        )
-
-    jira_base_url = get_required_input(
-        "Jira base URL (for example https://your-company.atlassian.net): "
-    )
-    jira_email = get_required_input("Jira email address: ")
+            if prefix == "F4":
+                break
+            try:
+                while True:
+                    organization_url = get_required_input(
+                        "Azure DevOps organization URL "
+                        "(for example https://dev.azure.com/your-org): "
+                    ).rstrip("/")
+                    parsed_url = urlparse(organization_url)
+                    if parsed_url.scheme in {"http", "https"} and parsed_url.netloc:
+                        break
+                    print_error("Enter a valid URL beginning with http:// or https://.")
+            except NavigationBack:
+                continue
+            ado_configs[prefix] = {"organization_url": organization_url}
+            print(
+                f"Added {prefix}. Enter another organization or press F4 "
+                "to save and continue."
+            )
+        try:
+            while True:
+                jira_base_url = get_required_input(
+                    "Jira base URL (for example https://your-company.atlassian.net): "
+                )
+                try:
+                    jira_email = get_required_input("Jira email address: ")
+                    break
+                except NavigationBack:
+                    continue
+            break
+        except NavigationBack:
+            continue
 
     configuration = {
         "ado_configs": ado_configs,
@@ -1037,10 +1084,10 @@ def ensure_environment_variables():
     print("7. Select OK on each window to save the changes.")
     print("8. Close and reopen PowerShell, Command Prompt, or VS Code.")
 
-    response = get_prompt_input(
-        "Open Windows Environment Variables now to add them? (yes/no): "
-    ).strip().lower()
-    if response in {"y", "yes"}:
+    if get_confirmation(
+        "Open Windows Environment Variables now to add them? (yes/no): ",
+        get_prompt_input,
+    ):
         launch_windows_environment_variables()
 
     get_prompt_input("After you add the missing values, press Enter to continue...")

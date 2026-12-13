@@ -237,9 +237,17 @@ You can also start it from PowerShell or Command Prompt:
 
 The launcher does not contain credentials. Tokens continue to come from Windows environment variables.
 
+### Interactive navigation
+
+At workflow prompts, enter `B` to go back, or `0` or `Q` to cancel and return to the main menu. Commands are case-insensitive. At the main menu, `0` or `Q` exits. Blank required inputs and invalid confirmation answers can be retried.
+
+Cancellation stops further Jira operations; it does not undo changes that already completed. In particular, a ticket created before the sync confirmation remains in Jira and its ledger mapping is retained. Cancelling first-time setup exits instead of opening the main menu without configuration.
+
+Unattended runs do not prompt. Configure Jira issue-type mappings and Jira defaults for required create fields before enabling unattended writes; failures are reported in the activity log and produce a nonzero exit code.
+
 ### Create a Jira ticket from an ADO work item
 
-At the Jira issue-key prompt, enter `C`, select the configured prefix for the Azure DevOps organization, and enter one ADO work-item ID. The prefix also selects the Jira project. The tool checks its local ledger and Jira for an existing ticket marker before creating anything. If a ticket recorded in the local ledger has since been deleted from Jira, the stale mapping is removed so the same ADO work item can be used to create a replacement.
+From the main menu, select **Create Jira Ticket from ADO**, select the configured prefix for the Azure DevOps organization, and enter one ADO work-item ID. The prefix also selects the Jira project. The tool checks its local ledger and Jira for an existing ticket marker before creating anything. If a ticket recorded in the local ledger has since been deleted from Jira, the stale mapping is removed so the same ADO work item can be used to create a replacement.
 
 The generated Jira Summary uses the ADO work-item type, ID, and title, for example `PBI 510626 - MPI Registration - IRP Reporting regarding USD-related fields`. The Description includes a link to the ADO work item, its Description, and Acceptance Criteria when that standard ADO field is populated. ADO description formatting such as headings, emphasis, links, and nested or ordered lists is preserved in Jira.
 
@@ -268,7 +276,7 @@ After you enter a Jira issue key, the script automatically loads and displays th
 
 ## Bulk work-item synchronization
 
-From the Jira issue prompt, enter `C` to create or reuse one Jira ticket per ADO work item. Enter work-item IDs as a comma-separated list, for example:
+From the main menu, select **Bulk Synchronization** to create or reuse one Jira ticket per ADO work item. Enter work-item IDs as a comma-separated list, for example:
 
 ```text
 510626, 510627, 510628

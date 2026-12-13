@@ -289,14 +289,98 @@ class AttachmentLinkParser(HTMLParser):
             self.urls.setdefault(attributes["href"], None)
 
 
+def _html_entity_decode(text):
+    """Decode common HTML entities to their plain text equivalents."""
+    entities = {
+        "&nbsp;": " ",
+        "&amp;": "&",
+        "&quot;": '"',
+        "&#39;": "'",
+        "&lt;": "<",
+        "&gt;": ">",
+        "&deg;": "°",
+        "&ordm;": "º",
+        "&raquo;": "»",
+        "&laquo;": "«",
+        "&mdash;": "—",
+        "&ndash;": "–",
+        "&hellip;": "...",
+        "&bull;": "•",
+        "&hellip;": "...",
+    }
+    for entity, char in entities.items():
+        text = text.replace(entity, char)
+    return text
+
+
+def _strip_html_tags(text):
+    """Remove all remaining HTML tags while preserving content.
+
+    This is a fallback for any tags not handled by the CommentTextParser.
+    """
+    # Remove HTML comments
+    text = re.sub(r"<!--.*?-->", "", text)
+    # Remove all remaining angle-bracket tags (preserving content)
+    # This regex matches <tag>...</tag> or <tag/> and keeps the inner text
+    while re.search(r"<[^>]+>", text):
+        text = re.sub(r"<[^>]+>", "", text)
+    return text
+
+
 def remove_html_formatting(comment_text):
+    """Convert HTML field values to readable plain text.
+
+    Handles:
+    - HTML entities (&nbsp; -> space, &amp; -> &, etc.)
+    - Specific tags: <br>, <p>, <div>, <li> -> newlines
+    - Nested structures
+    - Malformed HTML safely
+    - Existing plain-text descriptions remain unchanged
+    """
+    if not comment_text:
+        return ""
+
+    text = _html_entity_decode(comment_text)
+
+    # Use the existing parser for structured handling
     parser = CommentTextParser()
-    parser.feed(comment_text or "")
+    parser.feed(text)
     parser.close()
-    return parser.plain_text()
+    text = parser.plain_text()
+
+    # Fallback: strip any remaining HTML tags
+    if re.search(r"<[^>]+>", text):
+        text = _strip_html_tags(text)
+
+    # Normalize whitespace: multiple newlines to single, strip lines
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    text = "\n".join(lines)
+
+    return text if text.strip() else ""
 
 
-def get_comment_attachment_urls(comment_text, organization_url):
+def format_ado_field_value(value):
+    if value is None:
+        text = "(empty)"
+    elif isinstance(value, dict):
+        text = (
+            value.get("displayName")
+            or value.get("uniqueName")
+            or value.get("name")
+            or json.dumps(value, ensure_ascii=False, sort_keys=True)
+        )
+    elif isinstance(value, list):
+        text = ", ".join(format_ado_field_value(item) for item in value)
+    elif isinstance(value, str):
+        text = remove_html_formatting(value)
+        text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
+    else:
+        text = str(value)
+
+    if len(text) > 500:
+        return text[:497] + "..."
+
+    return text
     comment_text = comment_text or ""
     parser = AttachmentLinkParser()
     parser.feed(comment_text)
@@ -307,6 +391,38 @@ def get_comment_attachment_urls(comment_text, organization_url):
 
     attachments = []
     for url, name in parser.urls.items():
+        parsed_url = urlparse(url)
+        if parsed_url.scheme and parsed_url.scheme not in {"http", "https"}:
+            continue
+        if "/attachments/" not in parsed_url.path.lower():
+            continue
+        if not parsed_url.scheme and not parsed_url.netloc:
+            url = urljoin(organization_url.rstrip("/") + "/", url.lstrip("/"))
+        elif not parsed_url.scheme:
+            url = urljoin(organization_url, url)
+        if urlparse(url).scheme in {"http", "https"}:
+            attachments.append({"url": url, "name": name})
+    return attachments
+
+
+def get_comment_attachment_urls(comment_text, organization_url):
+    comment_text = comment_text or ""
+    parser = AttachmentLinkParser()
+    parser.feed(comment_text)
+    parser.close()
+    for match in re.finditer(
+        r"!\[([^\]]*)\]\(\s*(<[^>]+>|[^)\s]+)\s*\)",
+        comment_text,
+    ):
+        url = match.group(2).strip("<>")
+        parser.urls.setdefault(
+            url,
+            match.group(1) or "screenshot.png"
+        )
+
+    attachments = []
+    for url, name in parser.urls.items():
+
         parsed_url = urlparse(url)
         if parsed_url.scheme and parsed_url.scheme not in {"http", "https"}:
             continue

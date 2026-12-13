@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from config import (
     AUDIT_DIR,
     LEDGER_PATH,
+    NavigationBack,
+    WorkflowCancelled,
     configure_logging,
     ensure_setup,
     load_configuration,
@@ -89,6 +91,11 @@ def _run_unattended(args):
         preview_only=preview_only,
         allow_jira_writes=allow_writes,
     )
+    if result.get("failed", 0):
+        raise RuntimeError(
+            f"Unattended processing failed for {result['failed']} work item(s); "
+            "review the activity log for details."
+        )
     update_run_state(
         "completed",
         completed_at=datetime.now(timezone.utc).isoformat(),
@@ -152,6 +159,14 @@ def main(argv=None):
         else:
             ensure_setup()
             run_main_menu(run_sync)
+    except (NavigationBack, WorkflowCancelled):
+        update_run_state(
+            "cancelled",
+            completed_at=datetime.now(timezone.utc).isoformat(),
+            reason="User cancelled setup.",
+        )
+        print("Setup cancelled. Any changes already completed were not rolled back.")
+        exit_code = 0
     except KeyboardInterrupt:
         update_run_state(
             "interrupted",

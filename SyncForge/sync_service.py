@@ -16,8 +16,11 @@ from update_grouper import group_updates, render_group
 from config import (
     APP_VERSION,
     BASE_DIR,
+    NavigationBack,
+    WorkflowCancelled,
     ensure_environment_variables,
     ensure_setup,
+    get_confirmation,
     get_prompt_input,
     get_sync_target,
     get_required_environment_variable,
@@ -53,10 +56,10 @@ def _ado_work_item_url(prefix, work_item_id):
 
 
 def _confirm_sync(jira_issue_key):
-    response = get_prompt_input(
-        f"Post the planned updates to Jira issue {jira_issue_key}? (yes/no): "
-    ).strip().lower()
-    return response in {"y", "yes"}
+    return get_confirmation(
+        f"Post the planned updates to Jira issue {jira_issue_key}? (yes/no): ",
+        get_prompt_input,
+    )
 
 
 def _event_marker(event_type, source_org, work_item_id, source_id):
@@ -321,10 +324,7 @@ def _record_issue_creation_decision(
 
 
 def _confirm_jira_issue_creation():
-    response = get_prompt_input(
-        "Create this Jira ticket? (yes/no): "
-    ).strip().lower()
-    return response in {"y", "yes"}
+    return get_confirmation("Create this Jira ticket? (yes/no): ", get_prompt_input)
 
 
 def _get_required_jira_field_errors(error):
@@ -422,9 +422,11 @@ def _prompt_for_required_jira_field(field_metadata, error_message):
             f"Jira did not provide selectable options for {field_name}; "
             "enter the required value."
         )
-        selected_value = get_prompt_input(f"{field_name}: ").strip()
-        if not selected_value:
-            raise ValueError(f"A value is required for Jira field {field_name}.")
+        while True:
+            selected_value = get_prompt_input(f"{field_name}: ").strip()
+            if selected_value:
+                break
+            print_error(f"A value is required for Jira field {field_name}. Please try again.")
         schema = field_metadata.get("schema", {})
         field_type = schema.get("type") if isinstance(schema, dict) else None
         if field_type == "option":
@@ -439,6 +441,7 @@ def _create_jira_issue_with_required_fields(
     description,
     label,
     jira_api_token,
+    unattended=False,
 ):
     additional_fields = {}
     while True:
@@ -456,12 +459,22 @@ def _create_jira_issue_with_required_fields(
             required_errors = _get_required_jira_field_errors(error)
             if not required_errors:
                 raise
+            if unattended:
+                raise RuntimeError(
+                    "Jira requires additional create fields "
+                    f"({', '.join(required_errors)}); configure Jira so these "
+                    "fields have defaults before running unattended."
+                ) from error
             metadata = jira_client.get_jira_issue_create_field_metadata(
                 project_key,
                 issue_type_id,
                 jira_api_token,
             )
-            for field_id, error_message in required_errors.items():
+            required_fields = list(required_errors.items())
+            resolved_fields = {}
+            index = 0
+            while index < len(required_fields):
+                field_id, error_message = required_fields[index]
                 if field_id in additional_fields:
                     print_error(
                         f"Jira still requires {field_id} after its value was provided."
@@ -481,11 +494,21 @@ def _create_jira_issue_with_required_fields(
                         "was unavailable."
                     ) from error
                 field_metadata.setdefault("fieldId", field_id)
-                resolved_field_id, field_value = _prompt_for_required_jira_field(
-                    field_metadata,
-                    error_message,
-                )
+                try:
+                    resolved_field_id, field_value = _prompt_for_required_jira_field(
+                        field_metadata,
+                        error_message,
+                    )
+                except NavigationBack:
+                    if index == 0:
+                        raise
+                    index -= 1
+                    previous_field_id = required_fields[index][0]
+                    additional_fields.pop(resolved_fields.pop(previous_field_id), None)
+                    continue
                 additional_fields[resolved_field_id] = field_value
+                resolved_fields[field_id] = resolved_field_id
+                index += 1
 
 
 def _get_ado_work_item(prefix, work_item_id):
@@ -510,7 +533,7 @@ def _get_ado_work_item(prefix, work_item_id):
         raise RuntimeError(_format_ado_retrieval_error(work_item, error)) from error
 
 
-def _resolve_jira_issue_type(prefix, ado_work_item_type, jira_api_token):
+def _resolve_jira_issue_type(prefix, ado_work_item_type, jira_api_token, unattended=False):
     prefix_config = RUNTIME.config.ado_configs[prefix]
     issue_types = jira_client.get_jira_project_issue_types(prefix, jira_api_token)
     available_types = {
@@ -541,6 +564,12 @@ def _resolve_jira_issue_type(prefix, ado_work_item_type, jira_api_token):
         print(
             f"The saved Jira issue type '{mapped_type}' is no longer available "
             f"in project {prefix}; choose a replacement."
+        )
+
+    if unattended:
+        raise RuntimeError(
+            f"No valid Jira issue-type mapping for ADO type '{ado_work_item_type}' "
+            f"in {prefix}; configure jira_issue_type_mappings before running unattended."
         )
 
     names = sorted(issue_type["name"] for issue_type in available_types.values())
@@ -644,7 +673,10 @@ def _create_or_reuse_jira_issue(
     preview_only=False,
     approved=False,
     ado_project=None,
+    unattended=False,
 ):
+    if unattended and not (approved or preview_only):
+        raise RuntimeError("Unattended ticket creation requires prior approval.")
     prefix_config = RUNTIME.config.ado_configs[prefix]
     source_org = prefix_config["organization_url"]
     normalized_prefix = "".join(
@@ -914,9 +946,7 @@ def _create_or_reuse_jira_issue(
         raise RuntimeError(f"ADO work item {work_item_id} has no title.")
 
     issue_type = _resolve_jira_issue_type(
-        prefix,
-        ado_work_item_type.strip(),
-        jira_api_token,
+        prefix, ado_work_item_type.strip(), jira_api_token, unattended=unattended
     )
     summary = f"{ado_work_item_type.strip()} {work_item_id} - {title.strip()}"
     description, description_preview = _build_jira_issue_description(
@@ -971,6 +1001,7 @@ def _create_or_reuse_jira_issue(
             description=description,
             label=label,
             jira_api_token=jira_api_token,
+            unattended=unattended,
         )
         try:
             RUNTIME.ledger.save_verified_mapping(
@@ -1148,6 +1179,8 @@ def _run_bulk_sync(prefix, work_item_ids):
                     approved=False,
                 )
             )
+        except (NavigationBack, WorkflowCancelled):
+            raise
         except Exception as error:
             preview_results.append(
                 {
@@ -1165,31 +1198,40 @@ def _run_bulk_sync(prefix, work_item_ids):
             "Batch action - Preview again (P), approve all (A), "
             "approve individually (I), or cancel (C): "
         ).strip().upper()
-        if action in {"P", "A", "I", "C"}:
-            break
-        print_error("Choose P, A, I, or C.")
-
-    if action in {"P", "C"}:
-        print("Bulk synchronization cancelled; no Jira writes were performed.")
-        update_run_state(
-            "cancelled",
-            reason="User cancelled bulk preview.",
-            work_item_ids=work_item_ids,
-        )
-        if action == "P":
+        if action not in {"P", "A", "I", "C"}:
+            print_error("Choose P, A, I, or C.")
+            continue
+        if action in {"P", "C"}:
+            print("Bulk synchronization cancelled; no Jira writes were performed.")
+            update_run_state(
+                "cancelled",
+                reason="User cancelled bulk preview.",
+                work_item_ids=work_item_ids,
+            )
             return
-        return
-
-    approved_ids = set(work_item_ids)
-    if action == "I":
-        approved_ids = set()
-        print("\nSelect work items individually:")
-        for work_item_id in work_item_ids:
-            response = get_prompt_input(
-                f"Approve ADO work item {work_item_id}? (yes/no): "
-            ).strip().lower()
-            if response in {"y", "yes"}:
-                approved_ids.add(work_item_id)
+        approved_ids = set(work_item_ids)
+        if action == "I":
+            approved_ids = set()
+            print("\nSelect work items individually:")
+            index = 0
+            while index < len(work_item_ids):
+                work_item_id = work_item_ids[index]
+                try:
+                    if get_confirmation(
+                        f"Approve ADO work item {work_item_id}? (yes/no): ",
+                        get_prompt_input,
+                    ):
+                        approved_ids.add(work_item_id)
+                    else:
+                        approved_ids.discard(work_item_id)
+                    index += 1
+                except NavigationBack:
+                    if index == 0:
+                        break
+                    index -= 1
+            if index < len(work_item_ids):
+                continue
+        break
 
     results = []
     for index, work_item_id in enumerate(work_item_ids, start=1):
@@ -1217,6 +1259,8 @@ def _run_bulk_sync(prefix, work_item_ids):
             )
             result["skipped"] = result.get("cancelled", False)
             results.append(result)
+        except (NavigationBack, WorkflowCancelled):
+            raise
         except Exception as error:
             results.append(
                 {
@@ -1363,30 +1407,33 @@ def _run_queue_review():
         update_run_state("queue_reviewed", discovered_count=0)
         return
 
-    action = get_prompt_input(
-        "Queue action - process all (A), select IDs (S), or leave review only (N): "
-    ).strip().upper()
-    if action not in {"A", "S", "N"}:
-        print_error("No candidates were sent to bulk processing.")
-        update_run_state("queue_reviewed", discovered_count=len(candidates))
-        return
-    if action == "N":
-        update_run_state("queue_reviewed", discovered_count=len(candidates))
-        print("Candidates remain review-only; no Jira writes were performed.")
-        return
-
-    if action == "S":
-        requested = get_prompt_input(
-            "Enter work-item IDs to process, separated by commas: "
-        )
-        selected_ids = set(parse_bulk_work_item_ids(requested))
-        selected = [
-            candidate
-            for candidate in candidates
-            if str(candidate["work_item_id"]) in selected_ids
-        ]
-    else:
-        selected = candidates
+    while True:
+        action = get_prompt_input(
+            "Queue action - process all (A), select IDs (S), or leave review only (N): "
+        ).strip().upper()
+        if action not in {"A", "S", "N"}:
+            print_error("Choose A, S, or N.")
+            continue
+        if action == "N":
+            update_run_state("queue_reviewed", discovered_count=len(candidates))
+            print("Candidates remain review-only; no Jira writes were performed.")
+            return
+        if action == "S":
+            try:
+                requested = get_prompt_input(
+                    "Enter work-item IDs to process, separated by commas: "
+                )
+            except NavigationBack:
+                continue
+            selected_ids = set(parse_bulk_work_item_ids(requested))
+            selected = [
+                candidate
+                for candidate in candidates
+                if str(candidate["work_item_id"]) in selected_ids
+            ]
+        else:
+            selected = candidates
+        break
 
     grouped = {}
     for candidate in selected:
@@ -1448,6 +1495,12 @@ def summarize_bulk_results(work_item_ids, results):
 
 def _run_sync_once(target_override=None, preview_only=False, approved=False, unattended=False):
     LOGGER.info("Sync session started (version %s).", APP_VERSION)
+    if unattended and target_override is None:
+        raise RuntimeError("Unattended synchronization requires an explicit target.")
+    if unattended and not approved and not (
+        preview_only and target_override["mode"] in {"create", "bulk_create"}
+    ):
+        raise RuntimeError("Unattended synchronization requires prior approval.")
     if not unattended:
         ensure_setup()
         ensure_environment_variables()
@@ -1516,6 +1569,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             jira_api_token,
             preview_only=preview_only,
             approved=approved,
+            unattended=unattended,
         )
         if preview_only:
             return {

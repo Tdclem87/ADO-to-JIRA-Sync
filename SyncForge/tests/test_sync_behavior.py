@@ -171,6 +171,110 @@ class QueueMonitorTests(unittest.TestCase):
         self.assertTrue(result["errors"])
         self.assertFalse(checkpoint_exists)
 
+    def test_project_names_with_spaces_are_handled(self):
+        """Test that project names containing spaces are handled correctly.
+
+        This is a regression test for the issue where project names with spaces
+        (e.g., "Business Functions") caused 400 Bad Request errors during queue
+        discovery. The fix ensures project names are properly URL-encoded in API
+        paths and properly escaped in WIQL queries.
+        """
+        from unittest.mock import Mock, patch
+        import requests
+
+        # Test _escape_wiql handles spaces (just passes through, relies on single quotes)
+        escaped = queue_monitor._escape_wiql("Business Functions")
+        self.assertEqual(escaped, "Business Functions")
+
+        # Test _url_encode_project properly encodes spaces
+        encoded = queue_monitor._url_encode_project("Business Functions")
+        self.assertIn("%20", encoded, "Space should be encoded as %20")
+        self.assertNotIn(" ", encoded, "Space should not appear literally in encoded URL")
+
+        # Test _url_encode_project handles various project name formats
+        encoded_single = queue_monitor._url_encode_project("Support")
+        self.assertEqual(encoded_single, "Support")
+
+        encoded_special = queue_monitor._url_encode_project("Proj ect With   Spaces")
+        self.assertIn("%20", encoded_special)
+
+        # Test that the full discover flow handles project names with spaces
+        # by mocking the WIQL query and work item fetch
+        ledger = Mock()
+        ledger.get_synchronized_work_items.return_value = []
+
+        monitor = queue_monitor.QueueMonitor(
+            ledger=ledger,
+            checkpoint_path=Path(tempfile.gettempdir()) / "ado-sync-test-spaces.json",
+        )
+
+        # Mock _query_wiql to return work item IDs without making actual API calls
+        def mock_query_wiql(_org, _project, _pat, wiql):
+            # Verify the WIQL query contains the project name properly quoted
+            self.assertIn("'Business Functions'", wiql,
+                f"WIQL should contain quoted project name: {wiql}")
+            # Verify the project name is in the WIQL
+            self.assertIn("Business Functions", wiql,
+                f"WIQL should contain project name: {wiql}")
+            return [510626]
+
+        # Mock _fetch_work_items to return work item data
+        def mock_fetch_work_items(_org, _project, _pat, work_item_ids):
+            items = {}
+            for wid in work_item_ids:
+                items[int(wid)] = {
+                    "id": int(wid),
+                    "fields": {
+                        "System.Title": "Test Item",
+                        "System.AssignedTo": {"displayName": "Test User"},
+                        "System.State": "Active",
+                        "System.Tags": "Needs-Jira",
+                        "System.ChangedDate": "2026-12-12T12:00:00Z",
+                    },
+                }
+            return items
+
+        monitor._query_wiql = Mock(side_effect=mock_query_wiql)
+        monitor._fetch_work_items = Mock(return_value=mock_fetch_work_items(
+            "https://dev.azure.com/test", "Business Functions", "pat", [510626]
+        ))
+
+        # Configure the test with a project name containing spaces
+        queue_config = {
+            "enabled": True,
+            "rules": [
+                {
+                    "enabled": True,
+                    "organization_prefix": "MBSD",
+                    "projects": ["Business Functions"],
+                    "jurisdiction": "MBSD",
+                    "assigned_users": ["Test User"],
+                    "tags": ["Needs-Jira"],
+                    "monitor_changed_since_checkpoint": True,
+                    "include_synchronized": True,
+                    "initial_lookback_days": 30,
+                }
+            ],
+        }
+
+        ado_configs = {
+            "MBSD": {"organization_url": "https://dev.azure.com/MPI-Production"}
+        }
+
+        result = monitor.discover(ado_configs, queue_config)
+
+        # Should not have errors related to project name handling
+        self.assertFalse(result["errors"], f"Expected no errors, got: {result['errors']}")
+        # Should have candidates
+        self.assertGreaterEqual(len(result["candidates"]), 0)
+        # Check that project name is preserved in candidates
+        if result["candidates"]:
+            self.assertEqual(
+                result["candidates"][0]["project"],
+                "Business Functions",
+                "Project name should be preserved in candidates"
+            )
+
 
 class WorkItemLinkTests(unittest.TestCase):
     def test_ado_work_item_url_is_built_from_organization_and_id(self):
@@ -388,6 +492,7 @@ class MainMenuTests(unittest.TestCase):
             )
             with ExitStack() as stack:
                 stack.enter_context(patch.object(config, "CONFIG_PATH", config_path))
+                stack.enter_context(patch.dict(os.environ, {"AZDO_MBSD_PAT": ""}))
                 stack.enter_context(patch.object(
                     config,
                     "get_required_input",

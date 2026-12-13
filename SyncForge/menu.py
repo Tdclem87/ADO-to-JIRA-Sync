@@ -1,13 +1,17 @@
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 from config import (
     AUDIT_DIR,
+    NavigationBack,
+    WorkflowCancelled,
     add_queue_monitor_rule,
     add_organization_configuration,
+    get_confirmation,
     get_prompt_input,
     get_required_input,
     parse_bulk_work_item_ids,
@@ -46,7 +50,12 @@ def print_main_menu():
 
 def get_main_menu_selection():
     while True:
-        selection = get_prompt_input("Select an option: ").strip()
+        try:
+            selection = get_prompt_input("Select an option: ").strip()
+        except WorkflowCancelled:
+            return "0"
+        except NavigationBack:
+            continue
         if selection in {number for number, _ in MAIN_MENU}:
             return selection
         print_error("Invalid selection. Enter a number from the menu.")
@@ -89,43 +98,76 @@ def sync_existing_ticket(run_sync):
     prompt = "Jira issue key"
     if previous_issue:
         prompt += f" (Enter to reuse {previous_issue})"
-    value = get_prompt_input(prompt + ": ").strip().upper()
-    if not value and previous_issue:
-        value = previous_issue
-    run_sync({"mode": "sync", "jira_issue_key": value})
+    while True:
+        value = get_prompt_input(prompt + ": ").strip().upper()
+        if not value and previous_issue:
+            value = previous_issue
+        if not value:
+            print_error("A Jira issue key is required. Please try again.")
+            continue
+        prefix, separator, number = value.rpartition("-")
+        if (
+            not separator
+            or not re.fullmatch(r"\d+", number)
+            or not any(name.upper() == prefix for name in RUNTIME.config.ado_configs)
+        ):
+            print_error(
+                f"Enter a Jira issue key using a configured prefix ({_configured_prefixes()})."
+            )
+            continue
+        try:
+            run_sync({"mode": "sync", "jira_issue_key": value})
+            return
+        except NavigationBack:
+            print("Returning to the Jira issue prompt. Completed changes were not rolled back.")
 
 
 def create_ticket(run_sync):
-    prefix = _choose_prefix()
-    work_item_id = get_required_input("ADO work item ID: ").strip()
-    run_sync({
-        "mode": "create",
-        "prefix": prefix,
-        "work_item_id": work_item_id,
-    })
+    while True:
+        prefix = _choose_prefix()
+        while True:
+            try:
+                work_item_id = get_required_input("ADO work item ID: ").strip()
+            except NavigationBack:
+                break
+            if not work_item_id.isdigit() or len(work_item_id) < 4:
+                print_error("Enter a numeric ADO work item ID with at least four digits.")
+                continue
+            try:
+                run_sync({
+                    "mode": "create",
+                    "prefix": prefix,
+                    "work_item_id": work_item_id,
+                })
+                return
+            except NavigationBack:
+                print("Returning to the ADO item prompt. Completed changes were not rolled back.")
 
 
 def bulk_synchronization(run_sync):
-    prefix = _choose_prefix()
-    input_value = get_required_input(
-        "ADO work item IDs (comma-separated) or text file path: "
-    )
-    work_item_ids = parse_bulk_work_item_ids(input_value)
-    if not work_item_ids:
-        print_error("No valid ADO work item IDs were found.")
-        return
-    if len(work_item_ids) == 1:
-        run_sync({
-            "mode": "create",
-            "prefix": prefix,
-            "work_item_id": work_item_ids[0],
-        })
-        return
-    run_sync({
-        "mode": "bulk_create",
-        "prefix": prefix,
-        "work_item_ids": work_item_ids,
-    })
+    while True:
+        prefix = _choose_prefix()
+        while True:
+            try:
+                input_value = get_required_input(
+                    "ADO work item IDs (comma-separated) or text file path: "
+                )
+            except NavigationBack:
+                break
+            work_item_ids = parse_bulk_work_item_ids(input_value)
+            if not work_item_ids:
+                print_error("No valid ADO work item IDs were found. Please try again.")
+                continue
+            target = (
+                {"mode": "create", "prefix": prefix, "work_item_id": work_item_ids[0]}
+                if len(work_item_ids) == 1
+                else {"mode": "bulk_create", "prefix": prefix, "work_item_ids": work_item_ids}
+            )
+            try:
+                run_sync(target)
+                return
+            except NavigationBack:
+                print("Returning to the bulk input. Completed changes were not rolled back.")
 
 
 def discover_support_queue(run_sync):
@@ -200,10 +242,10 @@ def open_activity_logs():
 
 
 def offer_open_logs_on_error():
-    answer = get_prompt_input(
-        "Open the application activity logs now? (yes/no): "
-    ).strip().lower()
-    if answer in {"y", "yes"}:
+    if get_confirmation(
+        "Open the application activity logs now? (yes/no): ",
+        get_prompt_input,
+    ):
         open_activity_logs()
 
 
@@ -284,10 +326,10 @@ def check_support_queue():
         offer_open_logs_on_error()
         return
 
-    run_test = get_prompt_input(
-        "Run a read-only test discovery now? (yes/no): "
-    ).strip().lower()
-    if run_test not in {"y", "yes"}:
+    if not get_confirmation(
+        "Run a read-only test discovery now? (yes/no): ",
+        get_prompt_input,
+    ):
         print("Read-only test discovery cancelled.")
         return
     if RUNTIME.session is None:
@@ -317,7 +359,7 @@ def check_support_queue():
         print("Discovery completed without API errors.")
 
 
-def settings_menu():
+def _settings_menu():
     while True:
         print("\nSettings & Configuration")
         print("========================")
@@ -331,7 +373,10 @@ def settings_menu():
         print("8. Configure Unattended Monitoring")
         print("9. View Changelog")
         print("0. Return to Main Menu")
-        selection = get_prompt_input("Select an option: ").strip()
+        try:
+            selection = get_prompt_input("Select an option: ").strip()
+        except NavigationBack:
+            return
         if selection == "1":
             add_organization_configuration()
         elif selection == "2":
@@ -348,12 +393,13 @@ def settings_menu():
             current = bool(
                 RUNTIME.config.update_grouping.get("enabled", True)
             )
-            action = get_prompt_input(
+            action = get_confirmation(
                 f"Intelligent grouping is currently "
                 f"{'enabled' if current else 'disabled'}; "
-                f"{'disable' if current else 'enable'} it? (yes/no): "
-            ).strip().lower()
-            if action in {"y", "yes"}:
+                f"{'disable' if current else 'enable'} it? (yes/no): ",
+                get_prompt_input,
+            )
+            if action:
                 set_update_grouping(not current)
                 print(
                     f"Intelligent update grouping "
@@ -365,12 +411,13 @@ def settings_menu():
             current = bool(
                 RUNTIME.config.queue_monitor.get("enabled", False)
             )
-            action = get_prompt_input(
+            action = get_confirmation(
                 f"Support queue discovery is currently "
                 f"{'enabled' if current else 'disabled'}; "
-                f"{'disable' if current else 'enable'} it? (yes/no): "
-            ).strip().lower()
-            if action in {"y", "yes"}:
+                f"{'disable' if current else 'enable'} it? (yes/no): ",
+                get_prompt_input,
+            )
+            if action:
                 if not current:
                     rules = RUNTIME.config.queue_monitor.get("rules", [])
                     enabled_rules = [
@@ -440,11 +487,12 @@ def settings_menu():
                 "Select an option: "
             ).strip()
             if unattended_selection == "1":
-                action = get_prompt_input(
+                action = get_confirmation(
                     f"{'Disable' if current_writes else 'Enable'} "
-                    f"unattended Jira writes? (yes/no): "
-                ).strip().lower()
-                if action in {"y", "yes"}:
+                    f"unattended Jira writes? (yes/no): ",
+                    get_prompt_input,
+                )
+                if action:
                     if not current_writes:
                         print_error(
                             "Warning: unattended Jira writes can create or "
@@ -487,6 +535,14 @@ def settings_menu():
             print_error("Invalid selection.")
 
 
+def settings_menu():
+    while True:
+        try:
+            return _settings_menu()
+        except NavigationBack:
+            continue
+
+
 def help_menu():
     while True:
         print("\nHelp & Documentation")
@@ -495,7 +551,10 @@ def help_menu():
         print("2. View Changelog")
         print("3. Command-Line Usage (Coming Soon)")
         print("0. Return to Main Menu")
-        selection = get_prompt_input("Select an option: ").strip()
+        try:
+            selection = get_prompt_input("Select an option: ").strip()
+        except NavigationBack:
+            return
         if selection == "1":
             view_readme()
         elif selection == "2":
@@ -530,8 +589,9 @@ def run_main_menu(run_sync):
             elif selection == "0":
                 print("Exiting SyncForge.")
                 return
-        except KeyboardInterrupt:
+        except (WorkflowCancelled, NavigationBack, KeyboardInterrupt):
             print("\nOperation cancelled. Returning to the main menu.")
+            print("Any changes already completed were not rolled back.")
         except Exception as error:
             RUNTIME.logger.exception("Menu workflow failed: %s", error)
             print_error(f"Workflow error: {error}")

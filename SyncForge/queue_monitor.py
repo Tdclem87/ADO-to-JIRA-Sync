@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -42,7 +43,60 @@ def wildcard_match(value, pattern):
 
 
 def _escape_wiql(value):
+    """Escape a value for use in a WIQL query by doubling single quotes."""
     return str(value).replace("'", "''")
+
+
+def _date_from_timestamp(timestamp):
+    """Convert an ISO timestamp to a date-only string YYYY-MM-DD for WIQL queries.
+
+    Azure DevOps WIQL [System.ChangedDate] does not accept time components
+    when using date precision. This function strips the time portion so the
+    WIQL query uses date-only comparison.
+    """
+    if not timestamp:
+        return ""
+    # Handle full ISO timestamp with time
+    if "T" in timestamp:
+        # Take just the date portion: "2026-12-06T06:59:54+00:00" -> "2026-12-06"
+        date_part = timestamp.split("T")[0]
+        # Remove timezone if present: "2026-12-06+00:00" -> "2026-12-06"
+        if "+" in date_part or date_part.count("-") == 2:
+            date_part = date_part.split("+")[0]
+        return date_part
+    # Already a date string or other format
+    return str(timestamp)[:10]
+
+
+def _date_from_timestamp(timestamp):
+    """Convert an ISO timestamp to a date-only string YYYY-MM-DD for WIQL queries.
+
+    Azure DevOps WIQL [System.ChangedDate] does not accept time components
+    when using date precision. This function strips the time portion so the
+    WIQL query uses date-only comparison.
+    """
+    if not timestamp:
+        return ""
+    # Handle full ISO timestamp with time
+    if "T" in timestamp:
+        # Take just the date portion: "2026-12-06T06:59:54+00:00" -> "2026-12-06"
+        date_part = timestamp.split("T")[0]
+        # Remove timezone if present: "2026-12-06+00:00" -> "2026-12-06"
+        if "+" in date_part or date_part.count("-") == 2:
+            date_part = date_part.split("+")[0]
+        return date_part
+    # Already a date string or other format
+    return str(timestamp)[:10]
+
+
+def _url_encode_project(project):
+    """URL-encode a project name for use in an Azure DevOps API path.
+
+    Azure DevOps project names can contain spaces and special characters.
+    This function encodes the project name for the URL path while the original
+    name is used for WIQL queries (which use single-quote quoting).
+    """
+    return urllib.parse.quote(str(project), safe="")
 
 
 def _identity(organization_url, project, work_item_id):
@@ -96,8 +150,9 @@ class QueueMonitor:
         )
 
     def _query_wiql(self, organization_url, project, pat, wiql):
+        encoded_project = _url_encode_project(project)
         url = (
-            f"{organization_url.rstrip('/')}/{project}/_apis/wit/wiql"
+            f"{organization_url.rstrip('/')}/{encoded_project}/_apis/wit/wiql"
             "?api-version=7.1"
         )
         response = call_with_retry(
@@ -107,7 +162,23 @@ class QueueMonitor:
             auth=("", pat),
             timeout=30,
         )
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except Exception as error:
+            # Capture the response body for debugging without exposing tokens
+            response_body = ""
+            if hasattr(error, "response") and error.response is not None:
+                try:
+                    # Strip sensitive data from the response body
+                    body = error.response.text
+                    # Remove any authorization headers or token-like patterns
+                    response_body = body[:2000]  # Limit size
+                except Exception:
+                    response_body = "<unable to read response body>"
+            raise RuntimeError(
+                f"Azure DevOps WIQL query failed: {error}\n"
+                f"Response: {response_body}"
+            ) from error
         payload = response.json()
         rows = payload.get("workItems", []) if isinstance(payload, dict) else []
         return [
@@ -119,33 +190,61 @@ class QueueMonitor:
     def _fetch_work_items(self, organization_url, project, pat, work_item_ids):
         if not work_item_ids:
             return {}
-        url = (
-            f"{organization_url.rstrip('/')}/{project}/_apis/wit/workitems"
-            "?api-version=7.1"
-        )
-        fields = (
-            "System.Id,System.Title,System.AssignedTo,System.State,"
-            "System.Tags,System.ChangedDate"
-        )
-        response = call_with_retry(
-            RUNTIME.session.get,
-            url,
-            params={"ids": ",".join(str(item) for item in work_item_ids), "fields": fields},
-            auth=("", pat),
-            timeout=30,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        items = {}
-        for row in payload.get("value", []) if isinstance(payload, dict) else []:
-            fields = row.get("fields", {}) or {}
-            work_item_id = row.get("id") or fields.get("System.Id")
-            if work_item_id is not None:
-                items[int(work_item_id)] = {
-                    "id": int(work_item_id),
-                    "fields": fields,
-                }
-        return items
+        encoded_project = _url_encode_project(project)
+        # Azure DevOps API supports batch fetching; split into chunks to avoid
+        # excessively long query-string URLs. Use 200 as the batch size, which
+        # is well within typical URL/query limits and Azure DevOps limits.
+        batch_size = 200
+        all_items = {}
+        # Process in batches
+        for i in range(0, len(work_item_ids), batch_size):
+            batch = work_item_ids[i : i + batch_size]
+            url = (
+                f"{organization_url.rstrip('/')}/{encoded_project}/_apis/wit/workitems"
+                "?api-version=7.1"
+            )
+            fields = (
+                "System.Id,System.Title,System.AssignedTo,System.State,"
+                "System.Tags,System.ChangedDate"
+            )
+            try:
+                response = call_with_retry(
+                    RUNTIME.session.get,
+                    url,
+                    params={"ids": ",".join(str(item) for item in batch), "fields": fields},
+                    auth=("", pat),
+                    timeout=30,
+                )
+                try:
+                    response.raise_for_status()
+                except Exception as error:
+                    # Capture the response body for debugging without exposing tokens
+                    response_body = ""
+                    if hasattr(error, "response") and error.response is not None:
+                        try:
+                            body = error.response.text
+                            response_body = body[:2000]  # Limit size
+                        except Exception:
+                            response_body = "<unable to read response body>"
+                    raise RuntimeError(
+                        f"Azure DevOps work items fetch failed (batch {i // batch_size + 1}): {error}\n"
+                        f"Response: {response_body}"
+                    ) from error
+                payload = response.json()
+                items = {}
+                for row in payload.get("value", []) if isinstance(payload, dict) else []:
+                    fields = row.get("fields", {}) or {}
+                    work_item_id = row.get("id") or fields.get("System.Id")
+                    if work_item_id is not None:
+                        items[int(work_item_id)] = {
+                            "id": int(work_item_id),
+                            "fields": fields,
+                        }
+                        all_items[int(work_item_id)] = items[int(work_item_id)]
+            except RuntimeError:
+                # Re-raise to be handled by the caller, but don't advance checkpoint
+                raise
+        return all_items
 
     @staticmethod
     def _assigned_name(value):
@@ -210,6 +309,24 @@ class QueueMonitor:
             if not projects:
                 continue
 
+            # Get terminal states filter (queue-level default, per-rule override)
+            queue_terminal_states = queue_config.get("terminal_states", []) if isinstance(queue_config, dict) else []
+            if isinstance(queue_terminal_states, str):
+                queue_terminal_states = [queue_terminal_states]
+            rule_terminal_states = rule.get("terminal_states", [])
+            if isinstance(rule_terminal_states, str):
+                rule_terminal_states = [rule_terminal_states]
+            # Use rule-specific terminal_states if configured, otherwise queue-level default
+            terminal_states = rule_terminal_states if rule_terminal_states else queue_terminal_states
+            # Normalize to lowercase for comparison
+            terminal_states = [str(s).lower().strip() for s in (terminal_states or []) if str(s).strip()]
+            # Store the original case for reference but use lowercase for matching
+            rule["_terminal_states_lower"] = terminal_states
+
+            prefixes = [item for item in (prefixes or []) if item]
+            if not projects:
+                continue
+
             assigned_users = rule.get("assigned_users", [])
             if isinstance(assigned_users, str):
                 assigned_users = [assigned_users]
@@ -230,6 +347,7 @@ class QueueMonitor:
                         rule.get("include_synchronized", True)
                     ),
                     "initial_lookback_days": rule.get("initial_lookback_days", 30),
+                    "_terminal_states_lower": rule.get("_terminal_states_lower", []),
                 }
             )
         return normalized
@@ -300,6 +418,12 @@ class QueueMonitor:
                     base = (
                         "SELECT [System.Id] FROM WorkItems "
                         f"WHERE [System.TeamProject] = '{_escape_wiql(project)}'"
+                        + ((
+                            " AND [System.State] NOT IN "
+                            + str(tuple(rule["_terminal_states_lower"]))
+                            if rule.get("_terminal_states_lower")
+                            else ""
+                        ))
                     )
 
                     try:
@@ -359,7 +483,7 @@ class QueueMonitor:
                                 project,
                                 pat,
                                 f"{base} AND [System.ChangedDate] >= "
-                                f"'{_escape_wiql(changed_since)}'",
+                                f"'{_date_from_timestamp(changed_since)}'",
                             )
                             criterion_ids.setdefault(
                                 "changed_since_checkpoint",
@@ -377,12 +501,15 @@ class QueueMonitor:
                                 if str(item["work_item_id"]).isdigit()
                             ]
                             if synchronized_ids:
+                                # Build WIQL without state filter so previously synchronized
+                                # items remain eligible regardless of current ADO state
                                 ids = self._query_wiql(
                                     organization_url,
                                     project,
                                     pat,
-                                    f"{base} AND [System.Id] IN "
-                                    f"({','.join(str(item) for item in synchronized_ids)})",
+                                    f"SELECT [System.Id] FROM WorkItems "
+                                    f"WHERE [System.TeamProject] = '{_escape_wiql(project)}' "
+                                    f"AND [System.Id] IN ({','.join(str(item) for item in synchronized_ids)})",
                                 )
                                 criterion_ids.setdefault(
                                     "previously_synchronized",

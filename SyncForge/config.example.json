@@ -16,6 +16,13 @@
   "queue_monitor": {
     "enabled": false,
     "checkpoint_path": "queue_checkpoints.json",
+    "terminal_states": [
+      "resolved",
+      "closed",
+      "done",
+      "completed",
+      "removed"
+    ],
     "rules": [
       {
         "enabled": true,
