@@ -1,0 +1,730 @@
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import requests
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import ado_client
+import queue_monitor
+import sync_service
+from sync_ledger import SyncLedger
+
+
+class QueueClassificationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.ledger = SyncLedger(root / "ledger.sqlite3", root / "audit")
+        self.addCleanup(self.ledger.close)
+        self.monitor = queue_monitor.QueueMonitor(self.ledger, root / "checkpoints.json")
+        self.org = "https://example.invalid/org"
+        self.configs = {
+            "SUP": {
+                "organization_url": self.org,
+                "jira_issue_type_mappings": {"Bug": "Task"},
+            }
+        }
+        self.rules = {
+            "enabled": True,
+            "rules": [{
+                "organization_prefix": "SUP",
+                "project": "Support Team",
+                "assigned_users": ["Analyst"],
+                "tags": ["i3v"],
+                "monitor_changed_since_checkpoint": True,
+                "include_synchronized": True,
+            }],
+        }
+        self.env = patch.dict(os.environ, {"AZDO_SUP_PAT": "test-token"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        comments_patch = patch.object(
+            ado_client, "get_work_item_comments_for_project", return_value=[]
+        )
+        self.comments = comments_patch.start()
+        self.addCleanup(comments_patch.stop)
+
+    def item(self, work_item_id, state="Active", tags="", assigned="Engineering",
+             revision=3, changed="2026-12-13T10:00:00Z", item_type="Bug"):
+        return {
+            "id": work_item_id,
+            "fields": {
+                "System.Title": f"Item {work_item_id}",
+                "System.State": state,
+                "System.AssignedTo": assigned,
+                "System.Tags": tags,
+                "System.Rev": revision,
+                "System.ChangedDate": changed,
+                "System.WorkItemType": item_type,
+            },
+        }
+
+    def mapping(self, item, key=None):
+        self.ledger.save_created_issue(self.org, str(item), "SUP", key or f"SUP-{item}", "label")
+
+    def watermark(self, item, revision=3, changed="2026-12-13T10:00:00+00:00"):
+        self.ledger.record_decision(
+            run_id="prior", jira_issue_key=f"SUP-{item}",
+            event_type="queue_watermark", decision="completed",
+            source_org=self.org, work_item_id=item,
+            details={
+                "revision": revision, "changed_date": changed,
+                "comment_fingerprints": ado_client.comment_fingerprints([]),
+            },
+        )
+
+    def discover(self, items, tags=None, assigned=None):
+        tags = list(items) if tags is None else tags
+        assigned = [] if assigned is None else assigned
+
+        def query(_org, _project, _pat, wiql):
+            if "[System.AssignedTo]" in wiql:
+                return assigned
+            if "[System.Tags]" in wiql:
+                return tags
+            if "[System.ChangedDate]" in wiql:
+                return list(items)
+            if "[System.Id] IN" in wiql:
+                return [int(value) for value in wiql.split(" IN (")[1].split(")")[0].split(",")
+                        if int(value) in items]
+            raise AssertionError(wiql)
+
+        self.monitor._query_wiql = Mock(side_effect=query)
+        self.monitor._fetch_work_items = Mock(return_value=items)
+        return self.monitor.discover(self.configs, self.rules)
+
+    def test_classifies_terminal_tracking_reassignment_and_reopening(self):
+        for item in (103, 104, 105, 106, 107, 108):
+            self.mapping(item)
+        self.watermark(107)
+        self.ledger.complete_event(self.org, 108, "comment", "1", "SUP-999", "posted")
+        items = {
+            101: self.item(101, tags="i3v", assigned="Analyst"),
+            102: self.item(102, state="Closed", tags="i3v"),
+            103: self.item(103, state="Closed"),
+            104: self.item(104, state="Done"),
+            105: self.item(105),
+            106: self.item(106, state="Active"),
+            107: self.item(107, state="Resolved"),
+            108: self.item(108, tags="i3v"),
+            109: self.item(109, tags="i3verticals"),
+            110: self.item(110, tags="i3v", item_type="Unmapped"),
+        }
+        result = self.discover(items, assigned=[101])
+        self.assertEqual(result["errors"], [])
+        found = {item["work_item_id"]: item for item in result["candidates"]}
+        self.assertEqual({key: value["classification"] for key, value in found.items()}, {
+            101: "NEW_CANDIDATE", 102: "EXCLUDED_TERMINAL",
+            103: "TRACKED_UPDATE", 104: "TRACKED_UPDATE",
+            105: "TRACKED_UPDATE", 106: "TRACKED_UPDATE",
+            107: "UNCHANGED_TRACKED", 108: "REVIEW_REQUIRED", 110: "REVIEW_REQUIRED",
+        })
+        self.assertNotIn(109, found)
+        self.assertEqual(result["summary"]["total_evaluated"], 10)
+        self.assertEqual(result["summary"]["tracked_updates"], 4)
+        self.assertEqual(result["summary"]["review_required"], 2)
+        self.assertTrue({"assigned_user", "matching_tag:i3v", "changed_since_checkpoint"}
+                        <= set(found[101]["reason_details"]))
+        self.assertIn("previously_synchronized", found[105]["reason_details"])
+        self.assertIn("missing_jira_issue_type_mapping", found[110]["reason_details"])
+
+    def test_configured_wildcard_can_match_i3verticals(self):
+        self.rules["rules"][0]["tags"] = ["i3v*"]
+        result = self.discover({101: self.item(101, tags="i3verticals")})
+        self.assertEqual(result["candidates"][0]["classification"], "NEW_CANDIDATE")
+
+    def test_overlapping_rules_do_not_duplicate_candidates(self):
+        self.rules["rules"].append(dict(self.rules["rules"][0]))
+        result = self.discover({101: self.item(101, tags="i3v", assigned="Analyst")}, assigned=[101])
+        self.assertEqual(len(result["candidates"]), 1)
+        self.assertEqual(result["summary"]["total_evaluated"], 1)
+
+    def test_partial_fetch_does_not_advance_existing_checkpoint(self):
+        scope = "|".join(queue_monitor._identity(self.org, "Support Team", ""))
+        original = {scope: "2026-12-01T00:00:00+00:00"}
+        self.monitor.checkpoint_store.save_scopes(original)
+        self.monitor._query_wiql = Mock(return_value=[101, 102])
+        self.monitor._fetch_work_items = Mock(return_value={101: self.item(101, tags="i3v")})
+        result = self.monitor.discover(self.configs, self.rules)
+        self.assertTrue(result["errors"])
+        self.assertEqual(self.monitor.checkpoint_store.load(), original)
+        self.assertEqual(result["candidates"][0]["classification"], "REVIEW_REQUIRED")
+        self.assertEqual(result["summary"]["discovery_failures"], 1)
+        recovered = self.discover({
+            101: self.item(101, tags="i3v"), 102: self.item(102, tags="i3v")
+        })
+        self.assertFalse(recovered["errors"])
+        self.assertNotEqual(self.monitor.checkpoint_store.load(), original)
+        wiql = [call.args[3] for call in self.monitor._query_wiql.call_args_list]
+        self.assertTrue(any("'2026-12-01'" in query for query in wiql))
+        self.assertFalse(any("[System.State] NOT IN" in query for query in wiql))
+
+    def test_corrupt_checkpoint_is_reported_without_replacement(self):
+        path = self.monitor.checkpoint_store.path
+        path.write_text("{", encoding="utf-8")
+        result = self.monitor.discover(self.configs, self.rules)
+        self.assertTrue(result["errors"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "{")
+
+    def test_audit_includes_classification_summary_and_reasons(self):
+        result = self.discover({101: self.item(101, tags="i3v")})
+        queue_monitor.record_discovery(self.ledger, "queue-test", result)
+        export = json.loads(self.ledger.export_run("queue-test").read_text(encoding="utf-8"))
+        self.assertEqual(export["queue_discovery"]["summary"]["new_candidates"], 1)
+        self.assertIn("matching_tag:i3v", export["queue_discovery"]["candidates"][0]["reasons"])
+        self.assertNotIn("test-token", json.dumps(export))
+
+    def test_existing_synced_events_are_recognized_without_created_mapping(self):
+        self.ledger.complete_event(self.org, 103, "comment", "1", "SUP-103", "posted")
+        result = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        self.assertEqual(result["candidates"][0]["classification"], "TRACKED_UPDATE")
+
+    def test_prior_ambiguous_match_requires_review_without_a_mapping(self):
+        self.ledger.record_matching_decision(
+            "prior", self.org, "Support Team", 108, None, "ambiguous_match",
+            "source", candidates=["SUP-1", "SUP-2"],
+        )
+        result = self.discover({108: self.item(108, tags="i3v")})
+        self.assertEqual(result["candidates"][0]["classification"], "REVIEW_REQUIRED")
+        self.assertIn("ambiguous_or_missing_jira_mapping", result["candidates"][0]["reason_details"])
+
+    def test_jira_key_case_and_historical_no_change_mapping_evidence(self):
+        self.ledger.save_created_issue(self.org, "510628", "MBSD", "MBSD-165", "label")
+        for item, key, status in (
+            (510628, "MBSD-164", "no_changes"),
+            (521905, "MBSD-100", "posted"),
+            (521905, "mbsd-100", "existing"),
+            (523155, "MBSD-144", "posted"),
+            (523155, "mbsd-144", "existing"),
+            (524142, "MBSD-142", "posted"),
+            (524142, "MBSD-143", "posted"),
+            (527011, "mbsd-124", "posted"),
+            (527011, "mbsd-129", "posted"),
+            (999999, "MBSD-999", "no_changes"),
+        ):
+            self.ledger.complete_event(self.org, item, "fields", "1", key, status)
+        tracked = {
+            entry["work_item_id"]: entry
+            for entry in self.ledger.get_synchronized_work_items(self.org, "MBSD")
+        }
+        self.assertEqual(tracked["510628"]["jira_issue_key"], "MBSD-165")
+        self.assertTrue(tracked["510628"]["review_required"])
+        for item, key in ((521905, "MBSD-100"), (523155, "MBSD-144")):
+            self.assertFalse(tracked[str(item)]["review_required"])
+            self.assertEqual(tracked[str(item)]["jira_issue_key"], key)
+        for item in (524142, 527011, 999999):
+            self.assertTrue(tracked[str(item)]["review_required"])
+            self.assertIsNone(tracked[str(item)]["jira_issue_key"])
+
+    def test_watermark_invalidation_uses_case_insensitive_jira_identity(self):
+        self.mapping(103)
+        self.watermark(103)
+        self.ledger.record_decision(
+            run_id="failed", jira_issue_key="sup-103", event_type="queue_watermark",
+            decision="invalidated", source_org=self.org, work_item_id=103,
+        )
+        tracked = self.ledger.get_synchronized_work_items(self.org, "sup")
+        self.assertEqual(len(tracked), 1)
+        self.assertEqual(tracked[0]["jira_issue_key"], "SUP-103")
+        self.assertIsNone(tracked[0]["watermark"])
+
+    def test_latest_case_variant_controls_pending_revision_and_watermark(self):
+        self.mapping(103)
+        self.watermark(103)
+        self.ledger.complete_event(self.org, 103, "fields", "2", "sup-103", "failed")
+        self.ledger.complete_event(self.org, 103, "fields", "2", "SUP-103", "posted",
+                                   target_id="comment-2")
+        tracked = self.ledger.get_synchronized_work_items(self.org, "SUP")[0]
+        self.assertIsNotNone(tracked["watermark"])
+        self.assertEqual(self.ledger.get_field_revisions_to_check(self.org, 103, "SUP-103", 2), [])
+        self.ledger.complete_event(self.org, 103, "fields", "2", "sup-103", "failed")
+        tracked = self.ledger.get_synchronized_work_items(self.org, "SUP")[0]
+        self.assertIsNone(tracked["watermark"])
+        self.assertEqual(self.ledger.get_field_revisions_to_check(self.org, 103, "SUP-103", 2), [2])
+
+    def test_missing_revision_is_review_and_does_not_advance_checkpoint(self):
+        self.mapping(103)
+        item = self.item(103, state="Closed")
+        del item["fields"]["System.Rev"]
+        result = self.discover({103: item}, tags=[])
+        self.assertEqual(result["candidates"][0]["classification"], "REVIEW_REQUIRED")
+        self.assertTrue(result["errors"])
+        self.assertFalse(self.monitor.checkpoint_store.path.exists())
+
+    def test_pending_ledger_event_prevents_unchanged_classification(self):
+        self.mapping(103)
+        self.watermark(103)
+        self.ledger.complete_event(self.org, 103, "comment", "1", "SUP-103", "failed")
+        result = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        self.assertEqual(result["candidates"][0]["classification"], "TRACKED_UPDATE")
+        self.ledger.complete_event(self.org, 103, "comment", "1", "SUP-103", "posted")
+        result = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        self.assertEqual(result["candidates"][0]["classification"], "UNCHANGED_TRACKED")
+
+    def test_comment_change_without_revision_change_requires_update(self):
+        self.mapping(103)
+        self.watermark(103)
+        self.comments.return_value = [{"id": 5, "text": "new comment", "version": 1}]
+        result = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        self.assertEqual(result["candidates"][0]["classification"], "TRACKED_UPDATE")
+
+    def test_edited_or_deleted_comment_requires_review(self):
+        self.mapping(103)
+        old = [{"commentId": 5, "text": "before", "version": 1}]
+        self.ledger.record_decision(
+            run_id="prior", jira_issue_key="SUP-103", event_type="queue_watermark",
+            decision="completed", source_org=self.org, work_item_id=103,
+            details={
+                "revision": 3, "changed_date": "2026-12-13T10:00:00Z",
+                "comment_fingerprints": ado_client.comment_fingerprints(old),
+            },
+        )
+        for comments in ([{"id": 5, "text": "after", "version": 2}], []):
+            with self.subTest(comments=comments):
+                self.comments.return_value = comments
+                result = self.discover({103: self.item(103, revision=4)}, tags=[])
+                self.assertEqual(result["candidates"][0]["classification"], "REVIEW_REQUIRED")
+                self.assertIn("edited_or_removed_ado_comment", result["candidates"][0]["reason_details"])
+
+    def test_legacy_watermark_without_comment_fingerprint_requires_update(self):
+        self.mapping(103)
+        self.ledger.record_decision(
+            run_id="prior", jira_issue_key="SUP-103", event_type="queue_watermark",
+            decision="completed", source_org=self.org, work_item_id=103,
+            details={"revision": 3, "changed_date": "2026-12-13T10:00:00Z"},
+        )
+        result = self.discover({103: self.item(103)}, tags=[])
+        self.assertEqual(result["candidates"][0]["classification"], "TRACKED_UPDATE")
+        self.comments.assert_not_called()
+
+    def test_comment_discovery_failure_does_not_advance_checkpoint(self):
+        self.mapping(103)
+        self.watermark(103)
+        self.comments.side_effect = requests.RequestException("unavailable")
+        result = self.discover({103: self.item(103)}, tags=[])
+        self.assertTrue(result["errors"])
+        self.assertFalse(self.monitor.checkpoint_store.path.exists())
+
+    def test_comment_pagination_and_incomplete_response(self):
+        first = Mock(headers={})
+        first.json.return_value = {
+            "comments": [{"commentId": 1, "text": "one"}],
+            "continuationToken": "next", "totalCount": 2,
+        }
+        second = Mock(headers={})
+        second.json.return_value = {
+            "comments": [{"id": 2, "text": "two"}], "totalCount": 2,
+        }
+        session = Mock()
+        session.get.side_effect = [first, second]
+        with patch.object(ado_client.RUNTIME, "session", session):
+            comments = ado_client._load_work_item_comments("https://example.invalid", "test-token")
+        self.assertEqual(len(comments), 2)
+        self.assertEqual(session.get.call_args_list[1].kwargs["params"]["continuationToken"], "next")
+        first.json.return_value = {"comments": [], "totalCount": 1}
+        session.get.side_effect = None
+        session.get.return_value = first
+        with patch.object(ado_client.RUNTIME, "session", session):
+            with self.assertRaises(RuntimeError):
+                ado_client._load_work_item_comments("https://example.invalid", "test-token")
+
+    def test_failed_sync_invalidates_existing_watermark(self):
+        self.watermark(103)
+        self.ledger.record_decision(
+            run_id="failed", jira_issue_key="SUP-103", event_type="queue_watermark",
+            decision="invalidated", source_org=self.org, work_item_id=103,
+        )
+        result = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        self.assertEqual(result["candidates"][0]["classification"], "TRACKED_UPDATE")
+
+    def test_work_item_fetch_uses_200_item_batches_and_encoded_project(self):
+        def get(_url, **kwargs):
+            ids = [int(value) for value in kwargs["params"]["ids"].split(",")]
+            response = Mock()
+            response.json.return_value = {"value": [self.item(value) for value in ids]}
+            return response
+        session = Mock()
+        session.get.side_effect = get
+        with patch.object(queue_monitor.RUNTIME, "session", session):
+            result = self.monitor._fetch_work_items(self.org, "Support Team", "test-token", list(range(1, 402)))
+        self.assertEqual(len(result), 401)
+        self.assertEqual(session.get.call_count, 3)
+        self.assertTrue(all("Support%20Team" in call.args[0] for call in session.get.call_args_list))
+
+    def test_wiql_limit_fails_instead_of_truncating(self):
+        response = Mock()
+        response.headers = {}
+        response.json.return_value = {"workItems": [{"id": n} for n in range(20000)]}
+        session = Mock()
+        session.post.return_value = response
+        with patch.object(queue_monitor.RUNTIME, "session", session):
+            with self.assertRaisesRegex(RuntimeError, "result limit"):
+                self.monitor._query_wiql(self.org, "Support Team", "test-token", "SELECT")
+
+    def test_preview_does_not_process_candidates_or_complete_ledger_events(self):
+        result = self.discover({101: self.item(101, tags="i3v")})
+        runtime_config = Mock()
+        runtime_config.queue_monitor = self.rules
+        runtime_config.ado_configs = self.configs
+        runtime_config.config_path = Path(self.temporary.name) / "config.json"
+        with patch.object(sync_service.RUNTIME, "config", runtime_config):
+            with patch.object(sync_service.RUNTIME, "ledger", self.ledger):
+                with patch.object(sync_service, "QueueMonitor") as monitor:
+                    monitor.return_value.discover.return_value = result
+                    with patch.object(sync_service, "_run_sync_once", return_value={"summary": {}}) as run:
+                        with patch.object(sync_service.jira_client, "create_jira_issue") as create:
+                            preview = sync_service.run_unattended_monitor(preview_only=True)
+        self.assertEqual(preview["processed"], 0)
+        run.assert_not_called()
+        create.assert_not_called()
+        self.assertEqual(self.ledger.get_synchronized_work_items(self.org, "SUP"), [])
+
+    def test_automated_processing_skips_unchanged_terminal_and_review(self):
+        for item in (103, 107, 108):
+            self.mapping(item)
+        self.watermark(107)
+        self.ledger.complete_event(self.org, 108, "comment", "1", "SUP-999", "posted")
+        items = {
+            101: self.item(101, tags="i3v"),
+            102: self.item(102, state="Closed", tags="i3v"),
+            103: self.item(103, state="Closed"),
+            107: self.item(107, state="Done"),
+            108: self.item(108),
+        }
+        result = self.discover(items)
+        runtime_config = Mock()
+        runtime_config.queue_monitor = self.rules
+        runtime_config.ado_configs = self.configs
+        runtime_config.config_path = Path(self.temporary.name) / "config.json"
+        with patch.object(sync_service.RUNTIME, "config", runtime_config):
+            with patch.object(sync_service.RUNTIME, "ledger", self.ledger):
+                with patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}):
+                    with patch.object(sync_service, "QueueMonitor") as monitor:
+                        monitor.return_value.discover.return_value = result
+                        with patch.object(sync_service, "_run_sync_once", return_value={"summary": {}}) as run:
+                            output = sync_service.run_unattended_monitor(
+                                preview_only=False, allow_jira_writes=True
+                            )
+        self.assertEqual(output["processed"], 2)
+        self.assertEqual(run.call_count, 2)
+        targets = [call.kwargs["target_override"] for call in run.call_args_list]
+        self.assertIn({"mode": "sync", "jira_issue_key": "SUP-103", "work_item_ids": ["103"]}, targets)
+        self.assertIn({"mode": "bulk_create", "prefix": "SUP", "work_item_ids": ["101"]}, targets)
+
+    def test_incomplete_discovery_records_audit_and_never_processes(self):
+        result = {
+            "candidates": [], "errors": ["incomplete"],
+            "summary": queue_monitor.classification_summary([], ["incomplete"]),
+        }
+        runtime_config = Mock()
+        runtime_config.queue_monitor = self.rules
+        runtime_config.ado_configs = self.configs
+        runtime_config.config_path = Path(self.temporary.name) / "config.json"
+        with patch.object(sync_service.RUNTIME, "config", runtime_config):
+            with patch.object(sync_service.RUNTIME, "ledger", self.ledger):
+                with patch.object(sync_service, "QueueMonitor") as monitor:
+                    monitor.return_value.discover.return_value = result
+                    with patch.object(sync_service, "_run_sync_once") as run:
+                        with self.assertRaisesRegex(RuntimeError, "1 error"):
+                            sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        run.assert_not_called()
+        audit = json.loads(self.ledger.export_run(sync_service.RUNTIME.run_id).read_text(encoding="utf-8"))
+        self.assertEqual(audit["queue_discovery"]["summary"]["discovery_failures"], 1)
+
+    def test_failed_automated_item_is_not_counted_as_processed(self):
+        self.mapping(103)
+        self.watermark(103, revision=2)
+        result = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        runtime_config = Mock()
+        runtime_config.queue_monitor = self.rules
+        runtime_config.ado_configs = self.configs
+        runtime_config.config_path = Path(self.temporary.name) / "config.json"
+        with patch.object(sync_service.RUNTIME, "config", runtime_config):
+            with patch.object(sync_service.RUNTIME, "ledger", self.ledger):
+                with patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}):
+                    with patch.object(sync_service, "QueueMonitor") as monitor:
+                        monitor.return_value.discover.return_value = result
+                        with patch.object(sync_service, "_run_sync_once",
+                                          return_value={"summary": {"failure_count": 1}}):
+                            output = sync_service.run_unattended_monitor(
+                                preview_only=False, allow_jira_writes=True
+                            )
+        self.assertEqual((output["processed"], output["failed"]), (0, 1))
+        self.assertIsNone(self.ledger.get_synchronized_work_items(self.org, "SUP")[0]["watermark"])
+
+    def test_manual_review_uses_known_jira_mapping_for_tracked_item(self):
+        self.mapping(103)
+        result = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        runtime_config = Mock()
+        runtime_config.queue_monitor = self.rules
+        runtime_config.ado_configs = self.configs
+        with patch.object(sync_service.RUNTIME, "config", runtime_config):
+            with patch.object(sync_service.RUNTIME, "ledger", self.ledger):
+                with patch.object(sync_service, "QueueMonitor") as monitor:
+                    monitor.return_value.discover.return_value = result
+                    with patch.object(sync_service, "update_run_state"):
+                        with patch.object(sync_service, "_run_sync_once") as run:
+                            with patch("builtins.input", return_value="A"):
+                                sync_service._run_queue_review()
+        run.assert_called_once_with(target_override={
+            "mode": "sync", "jira_issue_key": "SUP-103", "work_item_ids": ["103"],
+        })
+
+    def test_only_successful_sync_records_watermark(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = self.configs
+        runtime_config.update_grouping = {"enabled": False}
+        runtime_config.failure_mode = "continue"
+        item = Mock()
+        item.rev = 3
+        item.fields = {"System.ChangedDate": "2026-12-13T10:00:00Z"}
+        item._links.additional_properties = {"workItemComments": {"href": "https://example.invalid"}}
+        for fail in (True, False):
+            with self.subTest(fail=fail):
+                with ExitStack() as stack:
+                    stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+                    stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+                    stack.enter_context(patch.dict(os.environ, {
+                        "JIRA_API_TOKEN": "test-token", "AZDO_SUP_PAT": "test-token",
+                    }))
+                    stack.enter_context(patch.object(sync_service, "update_run_state"))
+                    stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+                    stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_data",
+                                                     return_value=("No ID in summary", [], [])))
+                    connection = stack.enter_context(patch.object(sync_service, "Connection"))
+                    connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
+                    stack.enter_context(patch.object(
+                        sync_service.ado_client, "get_work_item_comments",
+                        side_effect=requests.RequestException("unavailable") if fail else None,
+                        return_value=[],
+                    ))
+                    stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+                    stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
+                    result = sync_service._run_sync_once(
+                        target_override={"mode": "sync", "jira_issue_key": "SUP-103",
+                                         "work_item_ids": ["103"]},
+                        approved=True, unattended=True,
+                    )
+                self.assertEqual(bool(result["summary"]["failure_count"]), fail)
+                tracked = self.ledger.get_synchronized_work_items(self.org, "SUP")
+                if fail:
+                    self.assertTrue(tracked[0]["review_required"])
+                else:
+                    self.assertEqual(tracked[0]["watermark"]["revision"], 3)
+                    self.assertEqual(
+                        tracked[0]["watermark"]["comment_fingerprints"],
+                        ado_client.comment_fingerprints([]),
+                    )
+
+    def test_grouped_sync_posts_only_new_comment_after_standalone_history(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = self.configs
+        runtime_config.update_grouping = {"enabled": True}
+        runtime_config.failure_mode = "continue"
+        item = Mock()
+        item.rev = 3
+        item.fields = {"System.ChangedDate": "2026-12-13T10:00:00Z"}
+        item._links.additional_properties = {"workItemComments": {"href": "https://example.invalid"}}
+        self.ledger.complete_event(self.org, 103, "comment", "1", "sup-103",
+                                   "posted", target_id="jira-old")
+        self.ledger.complete_event(self.org, 103, "comment", "1", "SUP-103", "failed")
+        comments = [
+            {"id": 1, "text": "old comment", "createdDate": "2026-12-13T10:00:00Z"},
+            {"id": 2, "text": "new comment", "createdDate": "2026-12-13T10:01:00Z"},
+        ]
+        existing = [{"id": "jira-old", "body": {"type": "text", "text": "old comment"}}]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {
+                "JIRA_API_TOKEN": "test-token", "AZDO_SUP_PAT": "test-token",
+            }))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_data",
+                                             return_value=("Item", [], existing)))
+            connection = stack.enter_context(patch.object(sync_service, "Connection"))
+            connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=comments))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
+            post = stack.enter_context(patch.object(
+                sync_service, "_post_or_reconcile_comment",
+                return_value=({"id": "jira-new"}, "posted"),
+            ))
+            target = {"mode": "sync", "jira_issue_key": "SUP-103", "work_item_ids": ["103"]}
+            preview = sync_service._run_sync_once(
+                target_override=target, approved=True, unattended=True, preview_only=True,
+            )
+            self.assertTrue(preview["preview"])
+            self.assertEqual(self.ledger.get_event(self.org, 103, "comment", "1", "SUP-103")["status"],
+                             "failed")
+            result = sync_service._run_sync_once(
+                target_override=target, approved=True, unattended=True,
+            )
+        self.assertEqual(result["summary"]["failure_count"], 0)
+        post.assert_called_once()
+        body = post.call_args.args[2]
+        self.assertIn("new comment", body)
+        self.assertNotIn("old comment", body)
+        self.assertEqual(
+            self.ledger.connection.execute("SELECT COUNT(*) FROM event_comment_mappings").fetchone()[0],
+            1,
+        )
+        self.assertEqual(self.ledger.get_event(self.org, 103, "comment", "1", "SUP-103")["status"],
+                         "reconciled")
+
+    def test_interrupted_group_is_backfilled_only_after_approval(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = self.configs
+        runtime_config.update_grouping = {"enabled": True}
+        runtime_config.failure_mode = "continue"
+        item = Mock()
+        item.rev = 3
+        item.fields = {"System.ChangedDate": "2026-12-13T10:00:00Z"}
+        item._links.additional_properties = {"workItemComments": {"href": "https://example.invalid"}}
+        raw = [{"id": 1, "text": "old comment", "createdDate": "2026-12-13T10:00:00Z"}]
+        formatted = [{
+            "WorkItemId": 103, "ADO": "SUP", "CommentId": 1,
+            "CommentCreatedDate": "2026-12-13T10:00:00Z", "CommentCreatedBy": "Unknown",
+            "CommentText": "old comment", "PlainText": "old comment",
+        }]
+        group = sync_service.group_updates(
+            formatted, [], [], [], self.org, "SUP",
+            {"enabled": True, "runtime_manual": True},
+        )[0]
+        existing = [{
+            "id": "jira-existing",
+            "body": {"type": "text", "text": group["marker"].replace("SYNCFORGE_", "ADO_TO_JIRA_")},
+        }]
+        target = {"mode": "sync", "jira_issue_key": "SUP-103", "work_item_ids": ["103"]}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {
+                "JIRA_API_TOKEN": "test-token", "AZDO_SUP_PAT": "test-token",
+            }))
+            stack.enter_context(patch.object(sync_service, "ensure_setup"))
+            stack.enter_context(patch.object(sync_service, "ensure_environment_variables"))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_data",
+                                             return_value=("Item", [], existing)))
+            connection = stack.enter_context(patch.object(sync_service, "Connection"))
+            connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=raw))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
+            post = stack.enter_context(patch.object(sync_service, "_post_or_reconcile_comment"))
+            sync_service._run_sync_once(target_override=target, preview_only=True)
+            self.assertEqual(self.ledger.connection.execute("SELECT COUNT(*) FROM grouped_comments").fetchone()[0], 0)
+            result = sync_service._run_sync_once(target_override=target, approved=True, unattended=True)
+        post.assert_not_called()
+        self.assertEqual(result["summary"]["failure_count"], 0)
+        self.assertEqual(self.ledger.connection.execute("SELECT COUNT(*) FROM event_comment_mappings").fetchone()[0], 1)
+
+    def test_group_discovered_immediately_before_post_is_reconciled(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = self.configs
+        runtime_config.update_grouping = {"enabled": True}
+        runtime_config.failure_mode = "continue"
+        item = Mock()
+        item.rev = 3
+        item.fields = {"System.ChangedDate": "2026-12-13T10:00:00Z"}
+        item._links.additional_properties = {"workItemComments": {"href": "https://example.invalid"}}
+        raw = [{"id": 1, "text": "comment", "createdDate": "2026-12-13T10:00:00Z"}]
+        formatted = [{
+            "WorkItemId": 103, "ADO": "SUP", "CommentId": 1,
+            "CommentCreatedDate": "2026-12-13T10:00:00Z", "CommentCreatedBy": "Unknown",
+            "CommentText": "comment", "PlainText": "comment",
+        }]
+        group = sync_service.group_updates(
+            formatted, [], [], [], self.org, "SUP",
+            {"enabled": True, "runtime_manual": True},
+        )[0]
+        existing = [{"id": "jira-existing", "body": {"type": "text", "text": group["marker"]}}]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {
+                "JIRA_API_TOKEN": "test-token", "AZDO_SUP_PAT": "test-token",
+            }))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_data",
+                side_effect=[("Item", [], []), ("Item", [], existing)],
+            ))
+            connection = stack.enter_context(patch.object(sync_service, "Connection"))
+            connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=raw))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
+            post = stack.enter_context(patch.object(sync_service, "_post_or_reconcile_comment"))
+            result = sync_service._run_sync_once(
+                target_override={"mode": "sync", "jira_issue_key": "SUP-103",
+                                 "work_item_ids": ["103"]},
+                approved=True, unattended=True,
+            )
+        post.assert_not_called()
+        self.assertEqual(result["summary"]["failure_count"], 0)
+        self.assertEqual(result["summary"]["grouped_comments_posted"], 0)
+        self.assertEqual(result["summary"]["grouped_comments_skipped"], 1)
+        row = self.ledger.connection.execute("SELECT status, target_id FROM grouped_comments").fetchone()
+        self.assertEqual((row["status"], row["target_id"]), ("reconciled", "jira-existing"))
+
+    def test_existing_ticket_preview_does_not_complete_events_or_write_jira(self):
+        runtime_config = Mock()
+        runtime_config.ado_configs = self.configs
+        runtime_config.update_grouping = {"enabled": False}
+        ledger = Mock()
+        ledger.get_comment_events_with_missing_targets.return_value = []
+        ledger.get_field_revisions_to_check.return_value = [2]
+        ledger.get_event.return_value = None
+        ledger.get_issue_group_history.return_value = ([], [])
+        ledger.get_work_item_sync_events.return_value = []
+        item = Mock()
+        item.rev = 2
+        item.fields = {"System.ChangedDate": "2026-12-13T10:00:00Z"}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
+            stack.enter_context(patch.dict(os.environ, {
+                "JIRA_API_TOKEN": "test-token", "AZDO_SUP_PAT": "test-token",
+            }))
+            stack.enter_context(patch.object(sync_service, "ensure_setup"))
+            stack.enter_context(patch.object(sync_service, "ensure_environment_variables"))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_data",
+                                             return_value=("Item 510626", [], [])))
+            connection = stack.enter_context(patch.object(sync_service, "Connection"))
+            connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=[]))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_field_update", return_value=None))
+            post = stack.enter_context(patch.object(sync_service, "_post_or_reconcile_comment"))
+            upload = stack.enter_context(patch.object(sync_service.jira_client, "upload_jira_attachment"))
+            confirm = stack.enter_context(patch.object(sync_service, "_confirm_sync"))
+            output = sync_service._run_sync_once(
+                target_override={"mode": "sync", "jira_issue_key": "SUP-103",
+                                 "work_item_ids": ["103"]},
+                preview_only=True,
+            )
+        self.assertTrue(output["preview"])
+        ledger.complete_event.assert_not_called()
+        post.assert_not_called()
+        upload.assert_not_called()
+        confirm.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

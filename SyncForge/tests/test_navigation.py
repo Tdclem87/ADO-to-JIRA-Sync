@@ -246,11 +246,14 @@ class NavigationTests(unittest.TestCase):
             "organization_prefix": "MBSD", "project": "Support", "work_item_id": 510626,
             "title": "Title", "state": "Active", "assigned_user": "", "tags": [],
             "last_modified": "", "discovery_reason": [],
+            "classification": "NEW_CANDIDATE", "reason_details": ["matching_tag:i3v"],
         }
         with patch.object(sync_service.RUNTIME, "config", self.runtime_config):
-            with patch.dict(os.environ, {"AZDO_MBSD_PAT": "test-token"}):
+            with patch.object(sync_service.RUNTIME, "ledger", Mock()), patch.dict(os.environ, {"AZDO_MBSD_PAT": "test-token"}):
                 with patch.object(sync_service, "QueueMonitor") as monitor:
-                    monitor.return_value.discover.return_value = {"candidates": [candidate], "errors": []}
+                    monitor.return_value.discover.return_value = {
+                        "candidates": [candidate], "errors": [], "summary": {},
+                    }
                     with patch.object(sync_service, "_run_bulk_sync") as bulk:
                         with patch("builtins.input", return_value="q"):
                             with redirect_stdout(io.StringIO()):
@@ -262,6 +265,8 @@ class NavigationTests(unittest.TestCase):
         ledger = Mock()
         ledger.get_comment_events_with_missing_targets.return_value = []
         ledger.get_field_revisions_to_check.return_value = []
+        ledger.get_issue_group_history.return_value = ([], [])
+        ledger.get_work_item_sync_events.return_value = []
         item = Mock()
         item.rev = 0
         item.fields = {}

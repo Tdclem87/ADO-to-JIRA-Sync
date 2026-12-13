@@ -5,11 +5,54 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import ado_client
 from models import RUNTIME
 from network import call_with_retry
 
 
 DEFAULT_CHECKPOINT_FILE = "queue_checkpoints.json"
+DEFAULT_TERMINAL_STATES = ("resolved", "closed", "done", "completed", "removed")
+CLASSIFICATIONS = (
+    "NEW_CANDIDATE", "TRACKED_UPDATE", "UNCHANGED_TRACKED",
+    "EXCLUDED_TERMINAL", "REVIEW_REQUIRED",
+)
+
+
+def classification_summary(candidates, errors, total_evaluated=None):
+    summary = {
+        "new_candidates": 0, "tracked_updates": 0, "unchanged_tracked": 0,
+        "excluded_terminal": 0, "review_required": 0,
+    }
+    keys = dict(zip(CLASSIFICATIONS, summary))
+    for candidate in candidates:
+        summary[keys[candidate["classification"]]] += 1
+    summary["total_evaluated"] = (
+        len(candidates) if total_evaluated is None else total_evaluated
+    )
+    summary["discovery_failures"] = len(errors)
+    return summary
+
+
+def record_discovery(ledger, run_id, result):
+    ledger.record_decision(
+        run_id=run_id,
+        jira_issue_key="QUEUE",
+        event_type="queue_discovery",
+        decision="incomplete" if result["errors"] else "completed",
+        details={
+            "summary": result["summary"],
+            "candidates": [
+                {
+                    "organization_prefix": item["organization_prefix"],
+                    "project": item["project"],
+                    "work_item_id": item["work_item_id"],
+                    "classification": item["classification"],
+                    "reasons": item["reason_details"],
+                }
+                for item in result["candidates"]
+            ],
+        },
+    )
 
 
 def validate_match_pattern(pattern):
@@ -25,6 +68,17 @@ def validate_match_pattern(pattern):
     if pattern.strip("*") == "":
         raise ValueError("Match pattern must contain text.")
     return pattern
+
+
+def _same_timestamp(first, second):
+    try:
+        values = [
+            datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            for value in (first, second)
+        ]
+    except ValueError:
+        return False
+    return all(value.tzinfo is not None for value in values) and values[0] == values[1]
 
 
 def wildcard_match(value, pattern):
@@ -116,9 +170,11 @@ class QueueCheckpointStore:
             return {}
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
-            return {}
+            if not isinstance(data, dict):
+                raise ValueError("Checkpoint file must contain a JSON object.")
+            return data
+        except (OSError, json.JSONDecodeError, ValueError) as error:
+            raise RuntimeError(f"Cannot load queue checkpoints from {self.path}: {error}") from error
 
     def get(self, organization_url, project):
         data = self.load()
@@ -162,25 +218,15 @@ class QueueMonitor:
             auth=("", pat),
             timeout=30,
         )
-        try:
-            response.raise_for_status()
-        except Exception as error:
-            # Capture the response body for debugging without exposing tokens
-            response_body = ""
-            if hasattr(error, "response") and error.response is not None:
-                try:
-                    # Strip sensitive data from the response body
-                    body = error.response.text
-                    # Remove any authorization headers or token-like patterns
-                    response_body = body[:2000]  # Limit size
-                except Exception:
-                    response_body = "<unable to read response body>"
-            raise RuntimeError(
-                f"Azure DevOps WIQL query failed: {error}\n"
-                f"Response: {response_body}"
-            ) from error
+        response.raise_for_status()
         payload = response.json()
-        rows = payload.get("workItems", []) if isinstance(payload, dict) else []
+        if not isinstance(payload, dict) or not isinstance(payload.get("workItems"), list):
+            raise RuntimeError("Azure DevOps WIQL response is incomplete.")
+        rows = payload["workItems"]
+        if len(rows) >= 20000 or payload.get("continuationToken") or response.headers.get("x-ms-continuationtoken"):
+            raise RuntimeError("Azure DevOps WIQL reached its result limit; narrow the queue rule.")
+        if any(not isinstance(row, dict) or row.get("id") is None for row in rows):
+            raise RuntimeError("Azure DevOps WIQL response contains an invalid work item.")
         return [
             int(row["id"])
             for row in rows
@@ -205,7 +251,7 @@ class QueueMonitor:
             )
             fields = (
                 "System.Id,System.Title,System.AssignedTo,System.State,"
-                "System.Tags,System.ChangedDate"
+                "System.Tags,System.ChangedDate,System.Rev,System.WorkItemType"
             )
             try:
                 response = call_with_retry(
@@ -215,24 +261,14 @@ class QueueMonitor:
                     auth=("", pat),
                     timeout=30,
                 )
-                try:
-                    response.raise_for_status()
-                except Exception as error:
-                    # Capture the response body for debugging without exposing tokens
-                    response_body = ""
-                    if hasattr(error, "response") and error.response is not None:
-                        try:
-                            body = error.response.text
-                            response_body = body[:2000]  # Limit size
-                        except Exception:
-                            response_body = "<unable to read response body>"
-                    raise RuntimeError(
-                        f"Azure DevOps work items fetch failed (batch {i // batch_size + 1}): {error}\n"
-                        f"Response: {response_body}"
-                    ) from error
+                response.raise_for_status()
                 payload = response.json()
+                if not isinstance(payload, dict) or not isinstance(payload.get("value"), list):
+                    raise RuntimeError("Azure DevOps work-item response is incomplete.")
                 items = {}
-                for row in payload.get("value", []) if isinstance(payload, dict) else []:
+                for row in payload["value"]:
+                    if not isinstance(row, dict):
+                        raise RuntimeError("Azure DevOps returned an invalid work item.")
                     fields = row.get("fields", {}) or {}
                     work_item_id = row.get("id") or fields.get("System.Id")
                     if work_item_id is not None:
@@ -241,6 +277,11 @@ class QueueMonitor:
                             "fields": fields,
                         }
                         all_items[int(work_item_id)] = items[int(work_item_id)]
+                missing = set(batch) - set(items)
+                if missing:
+                    raise RuntimeError(
+                        f"Azure DevOps omitted {len(missing)} requested work item(s)."
+                    )
             except RuntimeError:
                 # Re-raise to be handled by the caller, but don't advance checkpoint
                 raise
@@ -310,7 +351,7 @@ class QueueMonitor:
                 continue
 
             # Get terminal states filter (queue-level default, per-rule override)
-            queue_terminal_states = queue_config.get("terminal_states", []) if isinstance(queue_config, dict) else []
+            queue_terminal_states = queue_config.get("terminal_states", DEFAULT_TERMINAL_STATES)
             if isinstance(queue_terminal_states, str):
                 queue_terminal_states = [queue_terminal_states]
             rule_terminal_states = rule.get("terminal_states", [])
@@ -321,8 +362,6 @@ class QueueMonitor:
             # Normalize to lowercase for comparison
             terminal_states = [str(s).lower().strip() for s in (terminal_states or []) if str(s).strip()]
             # Store the original case for reference but use lowercase for matching
-            rule["_terminal_states_lower"] = terminal_states
-
             prefixes = [item for item in (prefixes or []) if item]
             if not projects:
                 continue
@@ -347,7 +386,7 @@ class QueueMonitor:
                         rule.get("include_synchronized", True)
                     ),
                     "initial_lookback_days": rule.get("initial_lookback_days", 30),
-                    "_terminal_states_lower": rule.get("_terminal_states_lower", []),
+                    "_terminal_states_lower": terminal_states,
                 }
             )
         return normalized
@@ -355,15 +394,44 @@ class QueueMonitor:
     def discover(self, ado_configs, queue_config=None):
         queue_config = queue_config if isinstance(queue_config, dict) else {}
         if not queue_config.get("enabled", True):
-            return {"candidates": [], "errors": [], "checkpoints_advanced": []}
+            return {"candidates": [], "errors": [], "checkpoints_advanced": [],
+                    "summary": classification_summary([], [])}
 
-        rules = self._normalized_rules(queue_config, ado_configs)
+        try:
+            rules = self._normalized_rules(queue_config, ado_configs)
+        except (TypeError, ValueError) as error:
+            errors = [f"Invalid queue configuration: {error}"]
+            return {"candidates": [], "errors": errors, "checkpoints_advanced": [],
+                    "summary": classification_summary([], errors)}
         candidates = {}
+        evaluated = set()
         errors = []
+        raw_rules = queue_config.get("rules", [])
+        enabled_count = (
+            sum(1 for rule in raw_rules if isinstance(rule, dict) and rule.get("enabled", True))
+            if isinstance(raw_rules, list) else 0
+        )
+        if (
+            not isinstance(raw_rules, list)
+            or any(not isinstance(rule, dict) for rule in raw_rules)
+            or not rules
+            or len(rules) != enabled_count
+        ):
+            errors.append("Every enabled queue rule must specify at least one ADO project.")
+            return {"candidates": [], "errors": errors, "checkpoints_advanced": [],
+                    "summary": classification_summary([], errors)}
         scope_success = {}
+        tracking_cache = {}
+        comment_fingerprints = {}
         discovery_started = datetime.now(timezone.utc)
         checkpoint_updates = {}
-        loaded_checkpoints = self.checkpoint_store.load()
+        try:
+            loaded_checkpoints = self.checkpoint_store.load()
+        except RuntimeError as error:
+            return {
+                "candidates": [], "errors": [str(error)], "checkpoints_advanced": [],
+                "summary": classification_summary([], [str(error)]),
+            }
 
         for rule in rules:
             jurisdiction = rule["jurisdiction"]
@@ -397,36 +465,43 @@ class QueueMonitor:
                     scope_success.setdefault(scope_key, True)
 
                     criterion_ids = {}
-                    checkpoint = self.checkpoint_store.get(
-                        organization_url,
-                        project,
-                    )
+                    checkpoint = loaded_checkpoints.get(scope_key)
                     if checkpoint is None:
                         try:
-                            lookback_days = max(
-                                1,
-                                int(rule["initial_lookback_days"]),
-                            )
+                            lookback_days = int(rule["initial_lookback_days"])
+                            if lookback_days <= 0:
+                                raise ValueError("lookback must be positive")
                         except (TypeError, ValueError):
-                            lookback_days = 30
+                            scope_success[scope_key] = False
+                            errors.append(
+                                f"{organization_url}/{project}: initial_lookback_days "
+                                "must be a positive integer."
+                            )
+                            continue
                         changed_since = (
                             discovery_started - timedelta(days=lookback_days)
                         ).isoformat(timespec="seconds")
                     else:
+                        if not isinstance(checkpoint, str):
+                            scope_success[scope_key] = False
+                            errors.append(f"{organization_url}/{project}: invalid discovery checkpoint.")
+                            continue
+                        try:
+                            datetime.fromisoformat(checkpoint.replace("Z", "+00:00"))
+                        except ValueError:
+                            scope_success[scope_key] = False
+                            errors.append(f"{organization_url}/{project}: invalid discovery checkpoint.")
+                            continue
                         changed_since = checkpoint
 
                     base = (
                         "SELECT [System.Id] FROM WorkItems "
                         f"WHERE [System.TeamProject] = '{_escape_wiql(project)}'"
-                        + ((
-                            " AND [System.State] NOT IN "
-                            + str(tuple(rule["_terminal_states_lower"]))
-                            if rule.get("_terminal_states_lower")
-                            else ""
-                        ))
                     )
 
                     try:
+                        for pattern in [*rule["assigned_users"], *rule["tags"]]:
+                            validate_match_pattern(pattern)
                         if rule["assigned_users"]:
                             user_predicates = []
                             for user in rule["assigned_users"]:
@@ -490,26 +565,29 @@ class QueueMonitor:
                                 set(),
                             ).update(ids)
 
-                        if rule["include_synchronized"] and self.ledger:
-                            synchronized = self.ledger.get_synchronized_work_items(
-                                organization_url,
-                                configured,
-                            )
-                            synchronized_ids = [
-                                int(item["work_item_id"])
+                        synchronized_by_id = {}
+                        if self.ledger:
+                            cache_key = (organization_url.casefold(), str(configured).casefold())
+                            if cache_key not in tracking_cache:
+                                tracking_cache[cache_key] = self.ledger.get_synchronized_work_items(
+                                    organization_url, configured
+                                )
+                            synchronized = tracking_cache[cache_key]
+                            synchronized_by_id = {
+                                int(item["work_item_id"]): item
                                 for item in synchronized
-                                if str(item["work_item_id"]).isdigit()
-                            ]
-                            if synchronized_ids:
-                                # Build WIQL without state filter so previously synchronized
-                                # items remain eligible regardless of current ADO state
+                                if str(item.get("work_item_id", "")).isdigit()
+                            }
+                            synchronized_ids = sorted(synchronized_by_id)
+                            for start in range(0, len(synchronized_ids), 200):
+                                batch = synchronized_ids[start:start + 200]
                                 ids = self._query_wiql(
                                     organization_url,
                                     project,
                                     pat,
                                     f"SELECT [System.Id] FROM WorkItems "
                                     f"WHERE [System.TeamProject] = '{_escape_wiql(project)}' "
-                                    f"AND [System.Id] IN ({','.join(str(item) for item in synchronized_ids)})",
+                                    f"AND [System.Id] IN ({','.join(str(item) for item in batch)})",
                                 )
                                 criterion_ids.setdefault(
                                     "previously_synchronized",
@@ -530,8 +608,11 @@ class QueueMonitor:
                         for work_item_id in discovered_ids:
                             item = work_items.get(work_item_id)
                             if not item:
-                                continue
+                                raise RuntimeError(
+                                    f"Azure DevOps omitted requested work item {work_item_id}."
+                                )
                             fields = item["fields"]
+                            evaluated.add(_identity(organization_url, project, work_item_id))
                             assigned_values = self._assigned_identity_values(
                                 fields.get("System.AssignedTo")
                             )
@@ -541,11 +622,17 @@ class QueueMonitor:
                                 for pattern in rule["assigned_users"]
                             )
                             tag_values = self._tags(fields.get("System.Tags"))
-                            tag_match = any(
-                                wildcard_match(tag_value, pattern)
+                            matched_tags = [
+                                tag_value
                                 for tag_value in tag_values
                                 for pattern in rule["tags"]
-                            )
+                                if (
+                                    str(tag_value).casefold() == "i3v"
+                                    if str(pattern).strip().casefold() == "i3v"
+                                    else wildcard_match(tag_value, pattern)
+                                )
+                            ]
+                            tag_match = bool(matched_tags)
                             identity = _identity(
                                 organization_url,
                                 project,
@@ -562,13 +649,115 @@ class QueueMonitor:
                                 reasons.append(reason)
                             if not reasons:
                                 continue
+                            tracking = (
+                                synchronized_by_id.get(work_item_id)
+                                if work_item_id in criterion_ids.get("previously_synchronized", set())
+                                else None
+                            )
+                            if not tracking and not assignment_match and not tag_match:
+                                continue
+                            details = []
+                            if assignment_match:
+                                details.append("assigned_user")
+                            details.extend(f"matching_tag:{tag.casefold()}" for tag in matched_tags)
+                            details.extend(
+                                reason for reason in reasons
+                                if reason in {"previously_synchronized", "changed_since_checkpoint"}
+                            )
+                            state = str(fields.get("System.State") or "").strip()
+                            if not state:
+                                classification = "REVIEW_REQUIRED"
+                                details.append("missing_state")
+                                scope_success[scope_key] = False
+                                errors.append(f"{organization_url}/{project}: work item {work_item_id} has no state.")
+                            elif tracking:
+                                watermark = tracking.get("watermark") or {}
+                                revision = fields.get("System.Rev")
+                                changed = fields.get("System.ChangedDate")
+                                if tracking.get("review_required") or not tracking.get("jira_issue_key"):
+                                    classification = "REVIEW_REQUIRED"
+                                    details.append("ambiguous_or_missing_jira_mapping")
+                                elif revision is None or not changed:
+                                    classification = "REVIEW_REQUIRED"
+                                    details.append("missing_revision_or_changed_date")
+                                    scope_success[scope_key] = False
+                                    errors.append(
+                                        f"{organization_url}/{project}: work item {work_item_id} "
+                                        "has no revision or changed date."
+                                    )
+                                elif isinstance(watermark.get("comment_fingerprints"), dict):
+                                    if identity not in comment_fingerprints:
+                                        comments = ado_client.get_work_item_comments_for_project(
+                                            organization_url, project, work_item_id, pat
+                                        )
+                                        comment_fingerprints[identity] = ado_client.comment_fingerprints(comments)
+                                    current_comments = comment_fingerprints[identity]
+                                    prior_comments = watermark["comment_fingerprints"]
+                                    if any(
+                                        current_comments.get(comment_id) != fingerprint
+                                        for comment_id, fingerprint in prior_comments.items()
+                                    ):
+                                        classification = "REVIEW_REQUIRED"
+                                        details.append("edited_or_removed_ado_comment")
+                                    elif (
+                                        current_comments == prior_comments
+                                        and str(revision) == str(watermark.get("revision"))
+                                        and _same_timestamp(changed, watermark.get("changed_date"))
+                                    ):
+                                        classification = "UNCHANGED_TRACKED"
+                                    else:
+                                        classification = "TRACKED_UPDATE"
+                                else:
+                                    classification = "TRACKED_UPDATE"
+                            elif state.casefold() in rule["_terminal_states_lower"]:
+                                classification = "EXCLUDED_TERMINAL"
+                            else:
+                                work_item_type = str(fields.get("System.WorkItemType") or "").strip()
+                                mappings = ado_configs[configured].get("jira_issue_type_mappings", {})
+                                mapped = isinstance(mappings, dict) and any(
+                                    str(key).casefold() == work_item_type.casefold() and bool(value)
+                                    for key, value in mappings.items()
+                                )
+                                if not work_item_type or not mapped:
+                                    classification = "REVIEW_REQUIRED"
+                                    details.append("missing_jira_issue_type_mapping")
+                                    if not work_item_type:
+                                        scope_success[scope_key] = False
+                                        errors.append(
+                                            f"{organization_url}/{project}: work item {work_item_id} "
+                                            "has no work-item type."
+                                        )
+                                else:
+                                    classification = "NEW_CANDIDATE"
                             existing = candidates.get(identity)
                             if existing:
+                                if tracking and tracking.get("jira_issue_key"):
+                                    if (
+                                        existing["jira_issue_key"]
+                                        and existing["jira_issue_key"].casefold() != tracking["jira_issue_key"].casefold()
+                                    ):
+                                        classification = "REVIEW_REQUIRED"
+                                        details.append("conflicting_jira_mappings")
+                                    elif not existing["jira_issue_key"]:
+                                        existing["jira_issue_key"] = tracking["jira_issue_key"]
+                                        existing["organization_prefix"] = configured
                                 existing["discovery_reason"] = sorted(
                                     set(existing["discovery_reason"]) | set(reasons)
                                 )
                                 if jurisdiction and jurisdiction not in existing["jurisdictions"]:
                                     existing["jurisdictions"].append(jurisdiction)
+                                existing["reason_details"] = sorted(
+                                    set(existing["reason_details"]) | set(details)
+                                )
+                                # A review or terminal decision from any rule is safer
+                                # than automatically creating an issue.
+                                priority = {
+                                    "REVIEW_REQUIRED": 5, "TRACKED_UPDATE": 4,
+                                    "UNCHANGED_TRACKED": 3, "EXCLUDED_TERMINAL": 2,
+                                    "NEW_CANDIDATE": 1,
+                                }
+                                if priority[classification] > priority[existing["classification"]]:
+                                    existing["classification"] = classification
                             else:
                                 assigned_to = self._assigned_name(
                                     fields.get("System.AssignedTo")
@@ -584,6 +773,9 @@ class QueueMonitor:
                                     "tags": self._tags(fields.get("System.Tags")),
                                     "last_modified": fields.get("System.ChangedDate", ""),
                                     "discovery_reason": sorted(reasons),
+                                    "reason_details": sorted(set(details)),
+                                    "classification": classification,
+                                    "jira_issue_key": tracking.get("jira_issue_key") if tracking else None,
                                     "jurisdictions": [jurisdiction] if jurisdiction else [],
                                 }
                     except Exception as error:
@@ -598,6 +790,13 @@ class QueueMonitor:
                             discovery_started.isoformat(timespec="seconds")
                         )
 
+        for candidate in candidates.values():
+            scope_key = "|".join(_identity(candidate["organization"], candidate["project"], ""))
+            if not scope_success.get(scope_key, False):
+                candidate["classification"] = "REVIEW_REQUIRED"
+                candidate["reason_details"] = sorted(
+                    set(candidate["reason_details"]) | {"incomplete_discovery"}
+                )
         checkpoint_updates = {
             key: value
             for key, value in checkpoint_updates.items()
@@ -606,6 +805,7 @@ class QueueMonitor:
         if checkpoint_updates:
             self.checkpoint_store.save_scopes(checkpoint_updates)
 
+        summary = classification_summary(list(candidates.values()), errors, len(evaluated))
         return {
             "candidates": sorted(
                 candidates.values(),
@@ -617,4 +817,5 @@ class QueueMonitor:
             ),
             "errors": errors,
             "checkpoints_advanced": sorted(checkpoint_updates),
+            "summary": summary,
         }

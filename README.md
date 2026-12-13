@@ -56,7 +56,7 @@ python -m unittest discover -s ".\SyncForge\tests"
 - Streams attachment downloads and uploads instead of loading entire files into memory.
 - Reuses one HTTP session per run for connection pooling.
 - Stores a clickable Jira link when an attachment exceeds the configured size limit.
-- Avoids duplicate posts, reimports ADO comments still present in ADO but missing from Jira, and checks recorded Jira IDs to restore deleted status/field comments. Attachment uploads are tracked by ADO source URL, so separate files with the same filename are not conflated.
+- Uses sync markers and ledger records to reconcile existing posts, reimports ADO comments still present in ADO but missing from Jira, and checks recorded Jira IDs to restore deleted status/field comments. Attachment uploads are tracked by ADO source URL.
 - Supports multiple Azure DevOps organizations using configurable Jira prefixes.
 - Writes the retrieved comments to `work_item_comments.csv` for review.
 
@@ -345,16 +345,28 @@ Add a `queue_monitor` object to `config.json`:
 - The rule wizard discovers project names from each configured organization's URL and PAT, then presents them as a numbered list. Enter comma-separated numbers or names. If discovery is unavailable, enter project names manually.
 - `jurisdiction` is an optional label for reporting and review, such as a business unit or legal jurisdiction. It does not filter ADO queries.
 - `assigned_users` accepts ADO display names or identity values. Matching is case-insensitive and partial by default. Use `*` for limited wildcards, up to two per value (`Tim*`, `*Clements`, or `*vertical*`).
-- `tags` uses case-insensitive partial matching. Use `*` for limited wildcards, up to two per value (`i3*`, `*verticals`, or `*jira*`). Azure DevOps `CONTAINS` is used as a discovery prefilter, then the app verifies the final match locally.
+- `tags` uses case-insensitive partial matching, except that `i3v` matches the exact tag `i3v`, not `i3verticals`. Configure `i3v*` or both tags explicitly to match both. Use `*` for limited wildcards, up to two per value. Azure DevOps `CONTAINS` is a discovery prefilter; the app verifies the final match locally.
 - `monitor_changed_since_checkpoint` is the changed-date rule. It discovers items modified after the saved checkpoint for that organization/project scope.
-- `include_synchronized` includes work items that already have a Jira mapping only when they also match a changed-date, assignment, or tag criterion. It does not discover every old synchronized item.
+- Previously synchronized items are monitored regardless of state, assignment, tags, or the legacy `include_synchronized` setting. They are discovered from existing ledger mappings and synchronized-event history.
 - `initial_lookback_days` controls only the first discovery for a new organization/project scope. For example, `30` searches for work items changed during the 30 days before the first discovery.
 - After the first successful discovery, the application saves a timestamp in `queue_checkpoints.json` separately for each organization/project. Later runs search for changes after that timestamp instead of repeatedly looking back 30 days.
 - If a discovery query or detail retrieval fails for a scope, that scope's checkpoint is not advanced. The next run may rediscover the same candidates rather than permanently lose unprocessed items.
 
 Discovery is read-only for ADO and Jira. It does not create or update Jira tickets. Each successful organization/project scope updates an atomic JSON checkpoint. If any query or detail retrieval fails for that scope, its checkpoint is not advanced.
 
-Queue review lists stable organization/project/work-item identities and discovery reasons. Candidates can then be sent to the existing bulk preview workflow, where approval is still required before Jira writes.
+Queue review lists stable organization/project/work-item identities, classifications, and discovery reasons:
+
+- `NEW_CANDIDATE`: matching assignment or tag, non-terminal state, and a configured Jira issue-type mapping.
+- `TRACKED_UPDATE`: a tracked item changed since its last successful synchronization, or its synchronization status cannot yet be proven current.
+- `UNCHANGED_TRACKED`: the ADO revision, changed timestamp, and comment fingerprint match a successful synchronization watermark, with no pending ledger events.
+- `EXCLUDED_TERMINAL`: an untracked matching item in a terminal state (by default Resolved, Closed, Done, Completed, or Removed). Customize `terminal_states` at queue or rule level.
+- `REVIEW_REQUIRED`: an ambiguous Jira mapping, missing issue-type mapping, missing fields, or incomplete discovery.
+
+Only new candidates and tracked updates are sent for processing. Previously tracked items without a complete successful watermark are conservatively reconciled again, not assumed to require Jira writes; preview and failed synchronization do not establish a watermark. Discovery reads tracked ADO comments (including pagination); edits or removals of already synchronized comments require review rather than silently marking them synchronized. The watermark cannot detect independent deletions or changes made directly in Jira without another synchronization.
+
+Each audit export includes a `queue_discovery` object with classification counts, failure counts, and candidate reasons. `total_evaluated` includes fetched items discarded by local matching; classification counts include only retained candidates, so the totals can differ. Existing audit fields remain unchanged. Discovery does not silently accept omitted work items or WIQL result-limit responses, and a failed scope does not advance its checkpoint. On an incomplete or corrupt checkpoint, inspect and recover the checkpoint file before retrying.
+
+**Safety:** Case-only Jira key differences are treated as the same issue; different issue numbers and conflicting historical evidence still require review. Keep unattended writes disabled until a controlled preview has been reviewed. Do not run concurrent writers against the same Jira issue: Jira comment posting is not an atomic idempotent operation.
 
 ## Intelligent update grouping
 
@@ -400,7 +412,7 @@ Enable it in `config.json`:
 - Grouping never combines different work items, organizations, projects, or fixed time windows.
 - Preview mode prints the exact proposed grouped Jira comment text and source events.
 
-Grouping uses deterministic markers and SQLite event-to-comment mappings. Jira posting is reconciled after uncertain outcomes before it retries. Attachment uploads and comment posting remain independent. Set `"enabled": false` to retain single-event synchronization.
+Grouping uses deterministic markers and SQLite event-to-comment mappings. Before grouping, it reconciles standalone and grouped events against existing Jira comments, including legacy markers. Failed events and deleted targets remain eligible for recovery; unknown group membership or ambiguous matching requires manual review. Jira posting is reconciled after uncertain outcomes before it retries. Attachment uploads and comment posting remain independent. Set `"enabled": false` to retain single-event synchronization.
 
 ## Jira ticket matching and duplicate prevention
 
@@ -540,7 +552,7 @@ The UI change is stored in `config.json`. Scheduled execution still requires the
 
 ## Migrating from ADO-to-JIRA-Sync to SyncForge
 
-The application was rebranded from "ADO-to-JIRA-Sync" to "SyncForge" in version 1.5.0. Your existing configuration and synchronization history are preserved — you only need to move your local data files into the new `SyncForge` folder.
+The unreleased 1.5.0 milestone rebrands "ADO-to-JIRA-Sync" to "SyncForge". The released version remains in `VERSION`. To preserve existing configuration and synchronization history, copy the local data files into the new `SyncForge` folder.
 
 ### Files to move
 
@@ -562,7 +574,7 @@ No file contents need to be edited. `config.json`, environment variables (`JIRA_
 
 - `Run SyncForge.cmd` reads `SyncForge/config.json` and `SyncForge/sync_ledger.sqlite3`.
 - Existing Jira ticket mappings and sync history remain valid — no tickets are recreated.
-- New sync comments use `[SYNCFORGE_...]` markers, but existing comments with `[ADO_TO_JIRA_...]` markers are still recognized for reconciliation, so no duplicate comments are posted.
+- New sync comments use `[SYNCFORGE_...]` markers, and existing `[ADO_TO_JIRA_...]` markers are recognized during reconciliation. Unknown historical group membership requires manual review.
 
 ### What you need to update
 

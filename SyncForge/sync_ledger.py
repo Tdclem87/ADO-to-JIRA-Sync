@@ -142,17 +142,33 @@ class SyncLedger:
             )
             """
         )
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_queue_events_org "
+            "ON sync_events (rtrim(lower(source_org), '/'), status)"
+        )
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_queue_decisions_org "
+            "ON sync_decisions (rtrim(lower(source_org), '/'), event_type)"
+        )
+        self.connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_queue_matching_org "
+            "ON matching_decisions (rtrim(lower(source_org), '/'))"
+        )
         self.connection.commit()
 
     def get_created_issue(self, source_org, work_item_id, project_key):
-        row = self.connection.execute(
+        rows = self.connection.execute(
             """
             SELECT jira_issue_key, marker FROM created_issues
-            WHERE source_org = ? AND work_item_id = ? AND project_key = ?
+            WHERE source_org = ? AND work_item_id = ? AND project_key = ? COLLATE NOCASE
             """,
             (source_org, str(work_item_id), project_key),
-        ).fetchone()
-        return dict(row) if row is not None else None
+        ).fetchall()
+        if len({row["jira_issue_key"].casefold() for row in rows}) > 1:
+            raise RuntimeError(
+                f"Conflicting Jira mappings for ADO item {work_item_id}; manual review is required."
+            )
+        return dict(rows[0]) if rows else None
 
     def record_matching_decision(
         self,
@@ -252,10 +268,10 @@ class SyncLedger:
         return dict(row) if row is not None else None
 
     def get_synchronized_work_items(self, source_org, project_key=None):
-        where = "WHERE source_org = ?"
+        where = "WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')"
         parameters = [source_org]
         if project_key:
-            where += " AND project_key = ?"
+            where += " AND project_key = ? COLLATE NOCASE"
             parameters.append(project_key)
         rows = self.connection.execute(
             f"""
@@ -265,7 +281,181 @@ class SyncLedger:
             """,
             parameters,
         ).fetchall()
-        return [dict(row) for row in rows]
+        items = {}
+
+        def add_mapping(work_item_id, key, jira_issue_key, authoritative=False):
+            if project_key and str(key).casefold() != str(project_key).casefold():
+                return
+            identity = (str(work_item_id), str(key).casefold())
+            entry = items.setdefault(identity, {
+                "work_item_id": str(work_item_id),
+                "project_key": key,
+                "jira_issue_keys": {},
+                "authoritative_keys": set(),
+                "weak_jira_issue_keys": {},
+                "review_required": False,
+            })
+            if jira_issue_key:
+                normalized = jira_issue_key.casefold()
+                existing = entry["jira_issue_keys"].get(normalized)
+                if (
+                    existing is None
+                    or (authoritative and normalized not in entry["authoritative_keys"])
+                    or (
+                        normalized not in entry["authoritative_keys"]
+                        and jira_issue_key.isupper() and not existing.isupper()
+                    )
+                ):
+                    entry["jira_issue_keys"][normalized] = jira_issue_key
+                if authoritative:
+                    entry["authoritative_keys"].add(normalized)
+            return entry
+
+        for row in rows:
+            add_mapping(row["work_item_id"], row["project_key"], row["jira_issue_key"], True)
+        event_rows = self.connection.execute(
+            """
+            SELECT DISTINCT work_item_id, jira_issue_key, status
+            FROM sync_events
+            WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')
+              AND status IN ('posted', 'reconciled', 'existing', 'no_changes',
+                             'uploaded', 'uploaded_existing', 'linked')
+            """,
+            (source_org,),
+        ).fetchall()
+        for row in event_rows:
+            jira_key = row["jira_issue_key"]
+            key, separator, _ = jira_key.rpartition("-")
+            if separator:
+                if row["status"] == "no_changes":
+                    entry = add_mapping(row["work_item_id"], key, None)
+                    if entry is not None:
+                        entry["weak_jira_issue_keys"].setdefault(jira_key.casefold(), jira_key)
+                else:
+                    add_mapping(row["work_item_id"], key, jira_key)
+        claim_rows = self.connection.execute(
+            """
+            SELECT work_item_id, jira_project, jira_issue_key, status
+            FROM jira_creation_claims
+            WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')
+              AND status IN ('creating', 'created_ledger_pending', 'created')
+            """,
+            (source_org,),
+        ).fetchall()
+        for row in claim_rows:
+            entry = add_mapping(
+                row["work_item_id"], row["jira_project"], row["jira_issue_key"], True
+            )
+            if entry is not None and (not row["jira_issue_key"] or row["status"] != "created"):
+                entry["review_required"] = True
+        matching_rows = self.connection.execute(
+            """
+            SELECT m.work_item_id, m.ado_project, m.jira_issue_key,
+                   m.decision, m.candidates_json
+            FROM matching_decisions AS m
+            JOIN (
+                SELECT MAX(id) AS id FROM matching_decisions
+                WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')
+                GROUP BY work_item_id, lower(ado_project)
+            ) AS latest ON latest.id = m.id
+            """,
+            (source_org,),
+        ).fetchall()
+        for row in matching_rows:
+            if row["decision"] not in {"ambiguous_match", "matching_failure"}:
+                continue
+            keys = json.loads(row["candidates_json"])
+            if row["jira_issue_key"]:
+                keys.append(row["jira_issue_key"])
+            prefixes = {
+                key.rpartition("-")[0] for key in keys
+                if isinstance(key, str) and "-" in key
+            }
+            if project_key and (not prefixes or any(
+                key.casefold() == project_key.casefold() for key in prefixes
+            )):
+                entry = add_mapping(row["work_item_id"], project_key, None)
+                if entry is not None:
+                    candidate_keys = {
+                        key.casefold() for key in keys if isinstance(key, str)
+                    }
+                    case_only_match = (
+                        row["decision"] == "ambiguous_match"
+                        and len(candidate_keys) == 1
+                        and candidate_keys == set(entry["jira_issue_keys"])
+                    )
+                    if not case_only_match:
+                        entry["review_required"] = True
+        watermark_rows = self.connection.execute(
+            """
+            SELECT d.work_item_id, d.jira_issue_key, d.decision, d.details_json,
+                   latest.was_completed
+            FROM sync_decisions AS d
+            JOIN (
+                SELECT MAX(id) AS id,
+                       MAX(CASE WHEN decision = 'completed' THEN 1 ELSE 0 END) AS was_completed
+                FROM sync_decisions
+                WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')
+                  AND event_type = 'queue_watermark'
+                GROUP BY work_item_id, lower(jira_issue_key)
+            ) AS latest ON latest.id = d.id
+            ORDER BY d.id
+            """,
+            (source_org,),
+        ).fetchall()
+        for row in watermark_rows:
+            key, separator, _ = row["jira_issue_key"].rpartition("-")
+            if separator:
+                identity = (str(row["work_item_id"]), key.casefold())
+                entry = (
+                    add_mapping(row["work_item_id"], key, row["jira_issue_key"])
+                    if row["decision"] == "completed" or row["was_completed"]
+                    else items.get(identity)
+                )
+                if entry is None and (not project_key or key.casefold() == project_key.casefold()):
+                    entry = add_mapping(row["work_item_id"], key, None)
+                    entry["review_required"] = True
+                if entry is not None:
+                    entry["watermark"] = (
+                        json.loads(row["details_json"]) if row["decision"] == "completed" else None
+                    )
+
+        pending_rows = self.connection.execute(
+            """
+            SELECT DISTINCT work_item_id, jira_issue_key
+            FROM (
+                SELECT work_item_id, jira_issue_key, status,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY work_item_id, event_type, source_id, lower(jira_issue_key)
+                           ORDER BY updated_at DESC, rowid DESC
+                       ) AS event_rank
+                FROM sync_events
+                WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')
+            )
+            WHERE event_rank = 1
+              AND status NOT IN ('posted', 'reconciled', 'existing', 'no_changes',
+                                 'uploaded', 'uploaded_existing', 'linked')
+            """,
+            (source_org,),
+        ).fetchall()
+        for row in pending_rows:
+            key, separator, _ = row["jira_issue_key"].rpartition("-")
+            entry = items.get((str(row["work_item_id"]), key.casefold()))
+            if separator and entry is not None:
+                entry["watermark"] = None
+
+        results = []
+        for entry in items.values():
+            keys = entry.pop("jira_issue_keys")
+            entry.pop("authoritative_keys")
+            weak_keys = entry.pop("weak_jira_issue_keys")
+            entry["jira_issue_key"] = next(iter(keys.values())) if len(keys) == 1 else None
+            entry["review_required"] = (
+                entry["review_required"] or len(keys) != 1
+                or bool(set(weak_keys) - set(keys))
+            )
+            results.append(entry)
+        return results
 
     def save_created_issue(
         self, source_org, work_item_id, project_key, jira_issue_key, marker
@@ -304,12 +494,14 @@ class SyncLedger:
             work_item_id,
             project_key,
         )
-        if existing and existing["jira_issue_key"] != jira_issue_key:
-            raise RuntimeError(
-                f"Conflicting Jira mapping for ADO {source_org}/{work_item_id}: "
-                f"ledger has {existing['jira_issue_key']} but found "
-                f"{jira_issue_key}."
-            )
+        if existing:
+            if existing["jira_issue_key"].casefold() != jira_issue_key.casefold():
+                raise RuntimeError(
+                    f"Conflicting Jira mapping for ADO {source_org}/{work_item_id}: "
+                    f"ledger has {existing['jira_issue_key']} but found "
+                    f"{jira_issue_key}."
+                )
+            return
         self.save_created_issue(
             source_org,
             work_item_id,
@@ -344,7 +536,7 @@ class SyncLedger:
             """
             SELECT * FROM grouped_comments
             WHERE source_org = ? AND project_key = ? AND work_item_id = ?
-              AND jira_issue_key = ? AND marker = ?
+              AND jira_issue_key = ? COLLATE NOCASE AND marker = ?
             """,
             (
                 source_org,
@@ -363,7 +555,7 @@ class SyncLedger:
                     """
                     SELECT * FROM grouped_comments
                     WHERE source_org = ? AND project_key = ? AND work_item_id = ?
-                      AND jira_issue_key = ? AND marker = ?
+                      AND jira_issue_key = ? COLLATE NOCASE AND marker = ?
                     """,
                     (
                         source_org,
@@ -378,6 +570,40 @@ class SyncLedger:
         group = dict(row)
         group["details"] = json.loads(group.pop("details_json"))
         return group
+
+    def get_issue_group_history(self, jira_issue_key):
+        groups = []
+        for row in self.connection.execute(
+            "SELECT * FROM grouped_comments WHERE jira_issue_key = ? COLLATE NOCASE",
+            (jira_issue_key,),
+        ):
+            group = dict(row)
+            group["details"] = json.loads(group.pop("details_json"))
+            groups.append(group)
+        mappings = [
+            dict(row) for row in self.connection.execute(
+                "SELECT * FROM event_comment_mappings WHERE jira_issue_key = ? COLLATE NOCASE",
+                (jira_issue_key,),
+            )
+        ]
+        return groups, mappings
+
+    def get_work_item_sync_events(self, source_org, work_item_id, jira_issue_key):
+        events = []
+        for row in self.connection.execute(
+                """
+                SELECT event_type, source_id, status, target_id, details_json
+                FROM sync_events
+                WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')
+                  AND work_item_id = ? AND jira_issue_key = ? COLLATE NOCASE
+                ORDER BY updated_at DESC, rowid DESC
+                """,
+                (source_org, str(work_item_id), jira_issue_key),
+        ):
+            event = dict(row)
+            event["details"] = json.loads(event.pop("details_json"))
+            events.append(event)
+        return events
 
     def complete_grouped_comment(
         self,
@@ -483,7 +709,8 @@ class SyncLedger:
             """
             SELECT * FROM sync_events
             WHERE source_org = ? AND work_item_id = ? AND event_type = ?
-              AND source_id = ? AND jira_issue_key = ?
+              AND source_id = ? AND jira_issue_key = ? COLLATE NOCASE
+            ORDER BY updated_at DESC
             """,
             (source_org, str(work_item_id), event_type, str(source_id), jira_issue_key),
         ).fetchone()
@@ -500,7 +727,7 @@ class SyncLedger:
             """
             SELECT event_type, source_id, status, target_id, details_json
             FROM sync_events
-            WHERE source_org = ? AND work_item_id = ? AND jira_issue_key = ?
+            WHERE source_org = ? AND work_item_id = ? AND jira_issue_key = ? COLLATE NOCASE
               AND event_type IN ('fields', 'state')
               AND status IN ('posted', 'reconciled', 'existing')
             """,
@@ -606,17 +833,22 @@ class SyncLedger:
             """
             SELECT source_id, status FROM sync_events
             WHERE source_org = ? AND work_item_id = ? AND event_type = 'fields'
-              AND jira_issue_key = ?
+              AND jira_issue_key = ? COLLATE NOCASE
+            ORDER BY updated_at DESC, rowid DESC
             """,
             (source_org, str(work_item_id), jira_issue_key),
         ).fetchall()
         completed_revisions = set()
+        seen_revisions = set()
         completed_statuses = {"posted", "reconciled", "existing", "no_changes"}
         for row in rows:
             try:
                 revision = int(row["source_id"])
             except (TypeError, ValueError):
                 continue
+            if revision in seen_revisions:
+                continue
+            seen_revisions.add(revision)
             if row["status"] in completed_statuses:
                 completed_revisions.add(revision)
 
@@ -710,6 +942,14 @@ class SyncLedger:
             ),
             {},
         )
+        queue_discovery = next(
+            (
+                decision["details"]
+                for decision in reversed(decisions)
+                if decision["event_type"] == "queue_discovery"
+            ),
+            None,
+        )
 
         export_path = self.audit_dir / f"sync-{run_id}.json"
         temporary_path = export_path.with_suffix(".tmp")
@@ -720,6 +960,7 @@ class SyncLedger:
                     "summary": run_summary,
                     "decisions": decisions,
                     "attachment_url_mapping": attachment_url_mapping,
+                    "queue_discovery": queue_discovery,
                 },
                 ensure_ascii=False,
                 indent=2,

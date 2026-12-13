@@ -25,7 +25,7 @@ from config import (
 )
 from models import RUNTIME
 from network import create_http_session
-from queue_monitor import QueueMonitor
+from queue_monitor import QueueMonitor, record_discovery
 
 
 MAIN_MENU = (
@@ -343,12 +343,13 @@ def check_support_queue():
         RUNTIME.config.ado_configs,
         queue_config,
     )
+    record_discovery(RUNTIME.ledger, RUNTIME.run_id, result)
     print(f"Discovered candidates: {len(result['candidates'])}")
     for candidate in result["candidates"]:
         print(
             f"- {candidate['organization_prefix']}/{candidate['project']} "
             f"{candidate['work_item_id']} - {candidate['title']} "
-            f"({', '.join(candidate['discovery_reason'])})"
+            f"({candidate['classification']}: {', '.join(candidate['reason_details'])})"
         )
     if result["errors"]:
         print_error("Discovery errors:")

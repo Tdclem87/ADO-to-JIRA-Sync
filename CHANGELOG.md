@@ -4,14 +4,24 @@ Notable user-visible changes are recorded here for each release.
 
 ## [Unreleased]
 
+### Added
+
+- Queue candidate classification, conservative synchronization watermarks, and discovery audit counts for the 1.5.0 milestone.
+
 ### Changed
 
 - Rebranded the application from "ADO-to-JIRA-Sync" to "SyncForge". The app name, launcher header, logger, lock file, sync reference markers, scripts, and documentation now use the SyncForge brand. Product names (Azure DevOps, Jira) and existing configuration/ledger data are unchanged.
+- Tracked work items remain monitored regardless of state, assignment, tags, or the legacy `include_synchronized` setting. The `i3v` tag matches exactly unless a wildcard is configured.
+- Synchronization reconciles standalone and grouped event history before posting, including legacy markers and interrupted groups. Case-only Jira issue-key differences no longer create mapping conflicts.
 
 ### Migration
 
 - Existing installations must copy `config.json`, `sync_ledger.sqlite3`, `queue_checkpoints.json`, `audit/`, `logs/`, `run_state.json`, and `work_item_comments.csv` from the old `ADO to JIRA` folder to the new `SyncForge` folder. No file contents need to be edited; environment variables and durable Jira labels are unchanged.
 - Windows scheduled tasks and shortcuts pointing to `.\ADO to JIRA\clean_ado_to_jira_sync.py` must be updated to `.\SyncForge\syncforge.py`.
+
+### Known issues
+
+- Unknown historical group membership and conflicting mappings require manual review. Do not run concurrent writers against the same Jira issue.
 
 ## [1.4.0] - 2026-12-12
 

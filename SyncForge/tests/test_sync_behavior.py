@@ -96,6 +96,7 @@ class QueueMonitorTests(unittest.TestCase):
                 "id": 510626,
                 "fields": {
                     "System.Title": "Customer incident",
+                    "System.WorkItemType": "Bug",
                     "System.AssignedTo": {"displayName": "Analyst One"},
                     "System.State": "Active",
                     "System.Tags": "Needs-Jira; Customer",
@@ -139,6 +140,8 @@ class QueueMonitorTests(unittest.TestCase):
                     "id": 510626,
                     "fields": {
                         "System.Title": "Overlapping item",
+                        "System.WorkItemType": "Bug",
+                        "System.Rev": 1,
                         "System.AssignedTo": "Analyst One",
                         "System.State": "Active",
                         "System.Tags": "Needs-Jira",
@@ -226,6 +229,7 @@ class QueueMonitorTests(unittest.TestCase):
                     "id": int(wid),
                     "fields": {
                         "System.Title": "Test Item",
+                        "System.WorkItemType": "Bug",
                         "System.AssignedTo": {"displayName": "Test User"},
                         "System.State": "Active",
                         "System.Tags": "Needs-Jira",
@@ -716,8 +720,14 @@ class JiraMatchingTests(unittest.TestCase):
                     "MBSD-999",
                     "ado-mbsd-510626",
                 )
+            ledger.save_verified_mapping(
+                "https://dev.azure.com/mbsd", 510626, "mbsd",
+                "mbsd-123", "different-marker",
+            )
+            preserved = ledger.get_created_issue("https://dev.azure.com/mbsd", 510626, "MBSD")
             ledger.close()
 
+        self.assertEqual(preserved, {"jira_issue_key": "MBSD-123", "marker": "ado-mbsd-510626"})
 
 class UpdateGrouperTests(unittest.TestCase):
     def test_manual_run_merges_status_priority_and_technical_field_updates(self):
@@ -1495,6 +1505,44 @@ class ConfigurationSetupTests(unittest.TestCase):
         )
         create_issue.assert_not_called()
 
+    def test_creation_reuses_case_variant_of_existing_mapping(self):
+        source_org = "https://example.invalid/org"
+        runtime_config = Mock()
+        runtime_config.ado_configs = {"MBSD": {"organization_url": source_org}}
+        ledger = Mock()
+        ledger.get_created_issue.return_value = {"jira_issue_key": "MBSD-123", "marker": "label"}
+        ledger.get_creation_claim.return_value = None
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_data",
+                                             return_value=("Item", [], [])))
+            stack.enter_context(patch.object(sync_service.jira_client, "find_jira_issues_by_label",
+                                             return_value=["mbsd-123", "MBSD-123"]))
+            create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue"))
+            key, reused = sync_service._create_or_reuse_jira_issue("MBSD", "510626", "token")
+        self.assertEqual((key, reused), ("MBSD-123", True))
+        create.assert_not_called()
+        ledger.save_created_issue.assert_not_called()
+
+    def test_creation_claim_conflict_requires_review_without_rewriting_mapping(self):
+        source_org = "https://example.invalid/org"
+        runtime_config = Mock()
+        runtime_config.ado_configs = {"MBSD": {"organization_url": source_org}}
+        ledger = Mock()
+        ledger.get_created_issue.return_value = {"jira_issue_key": "MBSD-123", "marker": "label"}
+        ledger.get_creation_claim.return_value = {"jira_issue_key": "MBSD-124"}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_data",
+                                             return_value=("Item", [], [])))
+            create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue"))
+            key, reused = sync_service._create_or_reuse_jira_issue("MBSD", "510626", "token")
+        self.assertEqual((key, reused), (None, False))
+        ledger.save_created_issue.assert_not_called()
+        create.assert_not_called()
+
     def test_deleted_jira_issue_mapping_is_removed_before_recreation(self):
         source_org = "https://dev.azure.com/mbsd"
         runtime_config = Mock()
@@ -1918,6 +1966,138 @@ class ConfigurationSetupTests(unittest.TestCase):
         )
         self.assertEqual(read_prefix.call_count, 3)
         self.assertEqual(read_other_values.call_count, 4)
+
+
+class GroupedReconciliationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.ledger = SyncLedger(root / "ledger.sqlite3", root / "audit")
+        self.addCleanup(self.ledger.close)
+        self.org = "https://example.invalid/org"
+        self.item = {"work_item_id": 42, "organization_url": self.org}
+        self.config = {"enabled": True, "manual_mode": "immediate", "runtime_manual": True}
+        self.ledger_patch = patch.object(sync_service.RUNTIME, "ledger", self.ledger)
+        self.ledger_patch.start()
+        self.addCleanup(self.ledger_patch.stop)
+
+    def comment(self, number):
+        return {
+            "WorkItemId": 42, "ADO": "SUP", "CommentId": str(number),
+            "CommentCreatedDate": "2026-01-01T10:00:00Z",
+            "CommentCreatedBy": "Analyst", "CommentText": f"Comment {number}",
+            "PlainText": f"Comment {number}",
+        }
+
+    def jira_comment(self, comment_id, text):
+        return {"id": comment_id, "body": {"type": "text", "text": text}}
+
+    def reconcile(self, comments, jira_comments, statuses=None, fields=None):
+        return sync_service._reconcile_group_inputs(
+            comments, statuses or [], fields or [], [], [self.item],
+            self.org, "SUP", "SUP-100", jira_comments, self.config,
+        )
+
+    def test_standalone_success_and_legacy_marker_skip_failed_and_deleted_retry(self):
+        for number, status, target in (
+            (1, "posted", "jira-1"), (2, "failed", "jira-2"),
+            (3, "posted", "deleted-jira-3"),
+        ):
+            self.ledger.complete_event(self.org, 42, "comment", number, "sup-100",
+                                       status, target_id=target)
+        marker = sync_service._event_marker("comment", self.org, 42, "4")
+        jira = [
+            self.jira_comment("jira-1", "existing"),
+            self.jira_comment("jira-2", "unrelated"),
+            self.jira_comment("jira-4", marker.replace("SYNCFORGE_", "ADO_TO_JIRA_")),
+        ]
+        pending, _, _, _, _ = self.reconcile([self.comment(n) for n in (1, 2, 3, 4)], jira)
+        self.assertEqual([item["CommentId"] for item in pending], ["2", "3"])
+
+    def test_grouped_events_survive_partial_mapping_and_regrouping(self):
+        original = [self.comment(1), self.comment(2)]
+        group = update_grouper.group_updates(
+            original, [], [], [], self.org, "SUP", self.config,
+        )[0]
+        self.ledger.complete_grouped_comment(
+            self.org, "SUP", 42, "sup-100", group["marker"],
+            group["category"], group["window"], "posted", target_id="group-1",
+            details={"source_events": group["events"]},
+        )
+        self.ledger.map_group_event(
+            self.org, "SUP", 42, "sup-100", "comment", "1",
+            group["marker"], "posted", target_id="group-1",
+        )
+        jira = [self.jira_comment("group-1", group["marker"])]
+        pending, _, _, _, _ = self.reconcile(original + [self.comment(3)], jira)
+        self.assertEqual([item["CommentId"] for item in pending], ["3"])
+        pending, _, _, _, _ = self.reconcile(original, [])
+        self.assertEqual([item["CommentId"] for item in pending], ["1", "2"])
+
+    def test_interrupted_group_is_recognized_from_legacy_marker(self):
+        comments = [self.comment(1), self.comment(2)]
+        group = update_grouper.group_updates(
+            comments, [], [], [], self.org, "SUP", self.config,
+        )[0]
+        jira = [self.jira_comment(
+            "group-1", group["marker"].replace("SYNCFORGE_", "ADO_TO_JIRA_")
+        )]
+        pending, _, _, recovered, _ = self.reconcile(comments, jira)
+        self.assertEqual(pending, [])
+        self.assertEqual(recovered[0][0]["marker"], group["marker"])
+        self.assertEqual(recovered[0][1]["id"], "group-1")
+
+    def test_older_case_variant_failure_does_not_override_later_success(self):
+        self.ledger.complete_event(self.org, 42, "comment", "1", "sup-100", "failed")
+        self.ledger.complete_event(
+            self.org, 42, "comment", "1", "SUP-100", "posted", target_id="jira-1"
+        )
+        pending, _, _, _, resolutions = self.reconcile(
+            [self.comment(1)], [self.jira_comment("jira-1", "existing")]
+        )
+        self.assertEqual(pending, [])
+        self.assertEqual(resolutions, [])
+
+    def test_unknown_group_and_unverifiable_success_require_review(self):
+        with self.assertRaisesRegex(RuntimeError, "manual review"):
+            self.reconcile([self.comment(1)], [self.jira_comment("x", "[SYNCFORGE_GROUP:unknown]")])
+        self.ledger.complete_event(self.org, 42, "comment", "1", "SUP-100", "posted")
+        with self.assertRaisesRegex(RuntimeError, "manual review"):
+            self.reconcile([self.comment(1)], [])
+
+    def test_changed_or_markerless_matching_comment_requires_review(self):
+        comment = self.comment(1)
+        with self.assertRaisesRegex(RuntimeError, "manual review"):
+            self.reconcile([comment], [self.jira_comment("x", "Comment 1")])
+        self.ledger.complete_event(
+            self.org, 42, "comment", "1", "SUP-100", "posted", target_id="x",
+            details={"source": {"CommentText": "Earlier text"}},
+        )
+        with self.assertRaisesRegex(RuntimeError, "has changed"):
+            self.reconcile([comment], [self.jira_comment("x", "Earlier text")])
+
+    def test_partial_group_history_with_unknown_members_requires_review(self):
+        self.ledger.map_group_event(
+            self.org, "SUP", 42, "SUP-100", "comment", "1",
+            "[SYNCFORGE_GROUP:old]", "posted", target_id="group-1",
+        )
+        jira = [self.jira_comment("group-1", "[SYNCFORGE_GROUP:old]")]
+        with self.assertRaisesRegex(RuntimeError, "manual review"):
+            self.reconcile([self.comment(1), self.comment(2)], jira)
+
+    def test_group_mappings_skip_synced_status_and_field_events(self):
+        for kind, source in (("state", "Closed:2026-01-01"), ("fields", "8")):
+            self.ledger.map_group_event(
+                self.org, "SUP", 42, "sup-100", kind, source,
+                "[SYNCFORGE_GROUP:old]", "posted", target_id="group-1",
+            )
+        status = {"work_item_id": 42, "state": "Closed", "changed_date": "2026-01-01"}
+        field = {"work_item_id": 42, "revision": 8}
+        _, statuses, fields, _, _ = self.reconcile(
+            [], [self.jira_comment("group-1", "[SYNCFORGE_GROUP:old]")], [status], [field]
+        )
+        self.assertEqual((statuses, fields), ([], []))
 
 
 class SyncLedgerTests(unittest.TestCase):

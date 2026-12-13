@@ -1,3 +1,7 @@
+import hashlib
+import json
+from urllib.parse import quote
+
 from models import RUNTIME
 from transforms import format_ado_field_value
 from network import call_with_retry
@@ -35,23 +39,70 @@ def get_work_item_comments(work_item_tracking_client, work_item_id, pat, work_it
     if not comments_link:
         return []
 
+    return _load_work_item_comments(comments_link, pat)
+
+
+def get_work_item_comments_for_project(organization_url, project, work_item_id, pat):
+    url = (
+        f"{organization_url.rstrip('/')}/{quote(str(project), safe='')}"
+        f"/_apis/wit/workItems/{work_item_id}/comments"
+    )
+    return _load_work_item_comments(url, pat, {"api-version": "7.1-preview.4"})
+
+
+def _load_work_item_comments(url, pat, base_params=None):
     comments = []
     continuation_token = None
+    seen_tokens = set()
     while True:
-        params = {"$top": 100}
+        params = {**(base_params or {}), "$top": 100}
         if continuation_token:
             params["continuationToken"] = continuation_token
-        response = RUNTIME.session.get(
-            comments_link,
+        response = call_with_retry(
+            RUNTIME.session.get,
+            url,
             params=params,
             auth=("", pat),
             timeout=30,
         )
         response.raise_for_status()
-        comments.extend(response.json().get("comments", []))
-        continuation_token = response.headers.get("x-ms-continuationtoken")
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("comments"), list):
+            raise RuntimeError("Azure DevOps returned an incomplete comments response.")
+        comments.extend(payload["comments"])
+        continuation_token = (
+            response.headers.get("x-ms-continuationtoken") or payload.get("continuationToken")
+        )
         if not continuation_token:
+            total = payload.get("totalCount")
+            if isinstance(total, int) and len(comments) < total:
+                raise RuntimeError("Azure DevOps returned an incomplete comments list.")
             return comments
+        if continuation_token in seen_tokens:
+            raise RuntimeError("Azure DevOps repeated a comments continuation token.")
+        seen_tokens.add(continuation_token)
+
+
+def comment_fingerprints(comments):
+    snapshots = {}
+    for comment in comments:
+        if not isinstance(comment, dict):
+            raise ValueError("Azure DevOps returned an invalid comment.")
+        comment_id = comment.get("id") or comment.get("commentId")
+        if comment_id is None or "text" not in comment:
+            raise ValueError("Azure DevOps returned a comment without an ID or text.")
+        snapshot = {
+            "id": str(comment_id),
+            "text": comment["text"],
+            "version": comment.get("version"),
+            "modified": comment.get("modifiedDate"),
+            "deleted": comment.get("isDeleted", False),
+        }
+        if snapshot["id"] in snapshots:
+            raise ValueError("Azure DevOps returned a duplicate comment ID.")
+        data = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, default=str)
+        snapshots[snapshot["id"]] = hashlib.sha256(data.encode("utf-8")).hexdigest()
+    return snapshots
 
 
 def get_work_item_status(work_item, work_item_id):
