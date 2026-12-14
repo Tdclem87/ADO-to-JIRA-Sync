@@ -2,13 +2,13 @@
 
 Notable user-visible changes are recorded here for each release.
 
-## [Unreleased]
+## [1.5.0] - 2026-12-13
 
 ### Added
 
 - Jira metadata-driven issue-type and required-field configuration with explicitly approved, scoped field defaults and unattended create validation.
 - Controlled unattended writes require an explicit organization/project/work-item allowlist, a per-run item limit, and fresh eligibility checks.
-- Queue candidate classification, conservative synchronization watermarks, and discovery audit counts for the 1.5.0 milestone.
+- Queue candidate classification, conservative synchronization watermarks, and discovery audit counts.
 
 ### Changed
 

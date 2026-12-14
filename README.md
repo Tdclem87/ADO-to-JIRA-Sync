@@ -475,9 +475,9 @@ During first-time setup, enter each organization's project-key prefix and URL in
 
 ## Screenshots
 
-These sanitized captures show the current version and workflows:
+These sanitized captures illustrate workflows; displayed versions and interface details may differ from the current release.
 
-![Version 1.3.0 Jira issue prompt with F1, F2, F3, and C create-ticket actions](screenshots/latest-jira-issue-prompt.svg)
+![Jira issue prompt with F1, F2, F3, and C create-ticket actions, captured in version 1.3.0](screenshots/latest-jira-issue-prompt.svg)
 
 ![Current sync preview with automatic summary and post confirmation](screenshots/latest-sync-preview.svg)
 
@@ -585,7 +585,7 @@ The UI change is stored in `config.json`. Scheduled execution still requires the
 
 ## Migrating from ADO-to-JIRA-Sync to SyncForge
 
-The unreleased 1.5.0 milestone rebrands "ADO-to-JIRA-Sync" to "SyncForge". The released version remains in `VERSION`. To preserve existing configuration and synchronization history, copy the local data files into the new `SyncForge` folder.
+The 1.5.0 release rebrands "ADO-to-JIRA-Sync" to "SyncForge". To preserve existing configuration and synchronization history, copy the local data files into the new `SyncForge` folder.
 
 ### Files to move
 
