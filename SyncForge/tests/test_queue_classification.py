@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -12,6 +13,8 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import ado_client
+import cli
+import config
 import queue_monitor
 import sync_service
 from sync_ledger import SyncLedger
@@ -51,6 +54,9 @@ class QueueClassificationTests(unittest.TestCase):
         )
         self.comments = comments_patch.start()
         self.addCleanup(comments_patch.stop)
+        reload_patch = patch.object(sync_service, "load_configuration")
+        self.reload_config = reload_patch.start()
+        self.addCleanup(reload_patch.stop)
 
     def item(self, work_item_id, state="Active", tags="", assigned="Engineering",
              revision=3, changed="2026-12-13T10:00:00Z", item_type="Bug"):
@@ -69,6 +75,18 @@ class QueueClassificationTests(unittest.TestCase):
 
     def mapping(self, item, key=None):
         self.ledger.save_created_issue(self.org, str(item), "SUP", key or f"SUP-{item}", "label")
+
+    def unattended(self, *items, limit=1):
+        return {
+            "allow_jira_writes": True,
+            "controlled_write": {
+                "enabled": True, "max_work_items_per_run": limit,
+                "allowlist": [
+                    {"organization": "SUP", "project": "Support Team", "work_item_id": item}
+                    for item in items
+                ],
+            },
+        }
 
     def watermark(self, item, revision=3, changed="2026-12-13T10:00:00+00:00"):
         self.ledger.record_decision(
@@ -100,6 +118,330 @@ class QueueClassificationTests(unittest.TestCase):
         self.monitor._query_wiql = Mock(side_effect=query)
         self.monitor._fetch_work_items = Mock(return_value=items)
         return self.monitor.discover(self.configs, self.rules)
+
+    def test_assignment_discovers_reversed_display_name_without_checkpoint_query(self):
+        self.rules["rules"][0].update({
+            "assigned_users": ["Tim Clements"], "tags": [],
+            "monitor_changed_since_checkpoint": False,
+        })
+        item = self.item(
+            207787, state="New", item_type="Feature",
+            assigned={"displayName": "Clements, Tim (MPBSDP)", "uniqueName": "example@example.invalid"},
+        )
+        self.configs["SUP"]["jira_issue_type_mappings"]["Feature"] = "Task"
+        def query(_org, _project, _pat, wiql):
+            if "[System.AssignedTo]" in wiql:
+                return [207787] if "'Tim'" in wiql and "'Clements'" in wiql else []
+            self.fail(f"Unexpected query: {wiql}")
+        self.monitor._query_wiql = Mock(side_effect=query)
+        self.monitor._fetch_work_items = Mock(return_value={207787: item})
+        result = self.monitor.discover(self.configs, self.rules, advance_checkpoints=False)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(result["candidates"][0]["classification"], "NEW_CANDIDATE")
+        self.assertIn("assigned_user", result["candidates"][0]["reason_details"])
+
+    def test_reversed_assignment_name_matching_does_not_match_other_people(self):
+        matches = queue_monitor.assignment_matches
+        self.assertTrue(matches({"displayName": "Clements, Tim (MPBSDP)"}, "tIm cLeMeNtS"))
+        self.assertTrue(matches({"displayName": "Tim Clements"}, "tim"))
+        self.assertTrue(matches({"uniqueName": "example@example.invalid"}, "example@"))
+        self.assertFalse(matches({"displayName": "Clements, Timothy (MPBSDP)"}, "Tim Clements"))
+        self.assertFalse(matches({"displayName": "Clements, Tim (MPBSDP)"}, "Tom Clements"))
+        self.assertFalse(matches({"displayName": "Clements, Tim (MPBSDP)"}, "Tim*Clements"))
+
+    def test_assignment_query_candidates_are_filtered_and_missing_type_requires_review(self):
+        self.rules["rules"][0].update({
+            "assigned_users": ["Tim Clements"], "tags": [],
+            "monitor_changed_since_checkpoint": False,
+        })
+        items = {
+            207787: self.item(207787, state="New", item_type="Feature",
+                              assigned={"displayName": "Clements, Tim (MPBSDP)"}),
+            207788: self.item(207788, state="New",
+                              assigned={"displayName": "Clements, Timothy (MPBSDP)"}),
+            207789: self.item(207789, state="Closed",
+                              assigned={"displayName": "Clements, Tim (MPBSDP)"}),
+        }
+        self.monitor._query_wiql = Mock(return_value=list(items))
+        self.monitor._fetch_work_items = Mock(return_value=items)
+        result = self.monitor.discover(self.configs, self.rules, advance_checkpoints=False)
+        classifications = {item["work_item_id"]: item["classification"] for item in result["candidates"]}
+        self.assertEqual(classifications, {207787: "REVIEW_REQUIRED", 207789: "EXCLUDED_TERMINAL"})
+        self.assertIn("missing_jira_issue_type_mapping", result["candidates"][0]["reason_details"])
+
+    def run_controlled(self, discovery, unattended, *, preview=False, allow=True, refresh=None, sync_result=None):
+        runtime_config = Mock(
+            queue_monitor=self.rules, ado_configs=self.configs,
+            config_path=Path(self.temporary.name) / "config.json", unattended=unattended,
+        )
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+            stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            monitor.return_value.discover.side_effect = [discovery] + [refresh or discovery] * 10
+            run = stack.enter_context(patch.object(
+                sync_service, "_run_sync_once",
+                return_value=sync_result or {"jira_issue_key": "SUP-101", "created": True, "summary": {}},
+            ))
+            result = sync_service.run_unattended_monitor(preview_only=preview, allow_jira_writes=allow)
+        return result, run, monitor
+
+    def test_controlled_mode_defaults_off_and_empty_list_never_writes(self):
+        discovery = self.discover({101: self.item(101, tags="i3v")})
+        for unattended in (
+            {"allow_jira_writes": True},
+            self.unattended(),
+            {"allow_jira_writes": False, "controlled_write": self.unattended(101)["controlled_write"]},
+        ):
+            with self.subTest(unattended=unattended):
+                result, run, _ = self.run_controlled(discovery, unattended)
+                self.assertFalse(result["jira_writes_enabled"])
+                self.assertEqual(result["processed"], 0)
+                run.assert_not_called()
+
+    def test_cli_flags_and_config_are_all_required_for_controlled_write(self):
+        discovery = self.discover({101: self.item(101, tags="i3v")})
+        cases = [
+            (["--automated"], True, False, False),
+            (["--automated", "--allow-jira-writes"], False, False, True),
+            (["--preview-only", "--automated", "--allow-jira-writes"], True, False, False),
+            (["--automated", "--allow-jira-writes"], True, True, False),
+        ]
+        for arguments, configured, writes, fails in cases:
+            with self.subTest(arguments=arguments, configured=configured), ExitStack() as stack:
+                unattended = self.unattended(101)
+                unattended["allow_jira_writes"] = configured
+                runtime_config = Mock(queue_monitor=self.rules, ado_configs=self.configs,
+                                      config_path=Path(self.temporary.name) / "config.json",
+                                      unattended=unattended)
+                stack.enter_context(patch.object(cli, "load_configuration"))
+                stack.enter_context(patch.object(cli, "update_run_state"))
+                stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+                stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+                stack.enter_context(patch.object(sync_service.RUNTIME, "session", Mock()))
+                stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+                stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+                monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+                monitor.return_value.discover.return_value = discovery
+                run = stack.enter_context(patch.object(
+                    sync_service, "_run_sync_once",
+                    return_value={"jira_issue_key": "SUP-101", "created": True, "summary": {}},
+                ))
+                args = cli.build_parser().parse_args(arguments)
+                if fails:
+                    with self.assertRaises(RuntimeError):
+                        cli._run_unattended(args)
+                else:
+                    self.assertEqual(cli._run_unattended(args), 0)
+                self.assertEqual(run.call_count, int(writes))
+
+    def test_allowlist_requires_exact_full_scope_with_case_insensitive_names(self):
+        discovery = self.discover({101: self.item(101, tags="i3v")})
+        cases = [
+            ("sup", "sUpPoRt TeAm", "101", True),
+            (self.org.upper() + "/", "Support Team", 101, True),
+            ("another-organization", "Support Team", 101, False),
+            ("SUP", "Support", 101, False),
+            ("SUP", "Support Team", 102, False),
+        ]
+        for organization, project, item_id, allowed in cases:
+            with self.subTest(organization=organization, project=project, item_id=item_id):
+                unattended = self.unattended(101)
+                unattended["controlled_write"]["allowlist"] = [{
+                    "organization": organization, "project": project, "work_item_id": item_id,
+                }]
+                result, run, monitor = self.run_controlled(discovery, unattended)
+                self.assertEqual(run.call_count, int(allowed))
+                self.assertEqual(len(result["controlled_write"]["skipped_allowlist"]), int(not allowed))
+                if allowed:
+                    self.assertFalse(monitor.return_value.discover.call_args.kwargs["advance_checkpoints"])
+
+    def test_organization_name_alias_must_resolve_uniquely(self):
+        configs = {
+            "SUP": {"organization_url": "https://dev.azure.com/MPI-Production"},
+            "OTHER": {"organization_url": "https://dev.azure.com/Other"},
+        }
+        candidate = {"organization": "https://dev.azure.com/mpi-production/", "organization_prefix": "SUP",
+                     "project": "Business Functions", "work_item_id": 123456}
+        entry = [{"organization": "mpi-production", "project": "business functions", "work_item_id": "123456"}]
+        self.assertTrue(sync_service._controlled_candidate_allowed(candidate, entry, configs))
+        configs["OTHER"]["organization_url"] = "https://mpi-production.visualstudio.com"
+        self.assertFalse(sync_service._controlled_candidate_allowed(candidate, entry, configs))
+
+    def test_controlled_limit_review_and_closed_tracked_item(self):
+        self.mapping(103)
+        self.mapping(108)
+        self.ledger.complete_event(self.org, 108, "comment", "1", "SUP-999", "posted")
+        items = {101: self.item(101, tags="i3v"), 103: self.item(103, state="Closed"),
+                 108: self.item(108), 109: self.item(109, state="Closed", tags="i3v")}
+        discovery = self.discover(items)
+        unattended = self.unattended(101, 103, 108, 109)
+        result, run, _ = self.run_controlled(discovery, unattended)
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual([x["work_item_id"] for x in result["controlled_write"]["skipped_limit"]], [103])
+        self.assertEqual([x["work_item_id"] for x in result["controlled_write"]["blocked_review"]], [108])
+        result, run, _ = self.run_controlled(discovery, self.unattended(103))
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.kwargs["target_override"]["jira_issue_key"], "SUP-103")
+
+    def test_changed_eligibility_or_mapping_blocks_before_write(self):
+        self.mapping(103)
+        discovery = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        for change in ("review", "missing", "different_jira", "different_project", "incomplete"):
+            with self.subTest(change=change):
+                refresh = deepcopy(discovery)
+                if change == "review":
+                    refresh["candidates"][0]["classification"] = "REVIEW_REQUIRED"
+                elif change == "missing":
+                    refresh["candidates"] = []
+                elif change == "different_jira":
+                    refresh["candidates"][0]["jira_issue_key"] = "SUP-999"
+                elif change == "different_project":
+                    refresh["candidates"][0]["project"] = "Engineering"
+                else:
+                    refresh["errors"] = ["incomplete"]
+                result, run, _ = self.run_controlled(discovery, self.unattended(103), refresh=refresh)
+                self.assertEqual(result["failed"], 0 if change == "review" else 1)
+                if change == "review":
+                    self.assertEqual(result["controlled_write"]["blocked_review"][0]["work_item_id"], 103)
+                run.assert_not_called()
+
+    def test_terminal_or_unchanged_on_revalidation_is_skipped(self):
+        self.mapping(103)
+        discovery = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        for classification in ("UNCHANGED_TRACKED", "EXCLUDED_TERMINAL"):
+            with self.subTest(classification=classification):
+                refreshed = deepcopy(discovery)
+                refreshed["candidates"][0]["classification"] = classification
+                result, run, _ = self.run_controlled(discovery, self.unattended(103), refresh=refreshed)
+                self.assertEqual(result["failed"], 0)
+                self.assertEqual(result["controlled_write"]["skipped_ineligible"][0]["classification"], classification)
+                run.assert_not_called()
+
+    def test_real_rediscovery_blocks_new_item_closed_before_write(self):
+        self.discover({101: self.item(101, tags="i3v")})
+        self.monitor._fetch_work_items.side_effect = [
+            {101: self.item(101, tags="i3v")},
+            {101: self.item(101, state="Closed", tags="i3v")},
+        ]
+        runtime_config = Mock(queue_monitor=self.rules, ado_configs=self.configs,
+                              config_path=Path(self.temporary.name) / "config.json",
+                              unattended=self.unattended(101))
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+            stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+            stack.enter_context(patch.object(sync_service, "QueueMonitor", return_value=self.monitor))
+            run = stack.enter_context(patch.object(sync_service, "_run_sync_once"))
+            result = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        run.assert_not_called()
+        self.assertEqual(result["controlled_write"]["skipped_ineligible"][0]["classification"], "EXCLUDED_TERMINAL")
+
+    def test_revoked_authorization_is_reloaded_before_write(self):
+        discovery = self.discover({101: self.item(101, tags="i3v")})
+        def revoke():
+            sync_service.RUNTIME.config = Mock(unattended={"allow_jira_writes": False})
+        self.reload_config.side_effect = revoke
+        result, run, _ = self.run_controlled(discovery, self.unattended(101))
+        self.assertEqual(result["failed"], 1)
+        run.assert_not_called()
+
+    def test_authorization_revoked_during_revalidation_is_blocked(self):
+        discovery = self.discover({101: self.item(101, tags="i3v")})
+        def reloaded():
+            if self.reload_config.call_count == 2:
+                sync_service.RUNTIME.config = Mock(unattended={"allow_jira_writes": False})
+        self.reload_config.side_effect = reloaded
+        result, run, _ = self.run_controlled(discovery, self.unattended(101))
+        self.assertEqual(result["failed"], 1)
+        run.assert_not_called()
+
+    def test_real_configuration_reload_blocks_revocation_during_discovery(self):
+        discovery = self.discover({101: self.item(101, tags="i3v")})
+        path = Path(self.temporary.name) / "config.json"
+        data = {"ado_configs": self.configs, "queue_monitor": self.rules,
+                "jira": {"base_url": "https://jira.example.invalid", "email": "test@example.invalid"},
+                "unattended": self.unattended(101)}
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.reload_config.side_effect = config.load_configuration
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(config, "CONFIG_PATH", path))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", None))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+            stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+            config.load_configuration()
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            def discover(*_args, **kwargs):
+                if not kwargs.get("advance_checkpoints", True):
+                    data["unattended"]["controlled_write"]["enabled"] = False
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                return discovery
+            monitor.return_value.discover.side_effect = discover
+            run = stack.enter_context(patch.object(sync_service, "_run_sync_once"))
+            result = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        self.assertEqual(result["failed"], 1)
+        run.assert_not_called()
+
+    def test_tracked_jira_mapping_must_match_authorized_prefix(self):
+        self.mapping(103, "OTHER-103")
+        discovery = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        result, run, _ = self.run_controlled(discovery, self.unattended(103))
+        self.assertEqual(result["failed"], 1)
+        run.assert_not_called()
+
+    def test_revalidation_does_not_change_checkpoint(self):
+        self.discover({101: self.item(101, tags="i3v")})
+        path = self.monitor.checkpoint_store.path
+        before = path.read_bytes()
+        result = self.monitor.discover(self.configs, self.rules, advance_checkpoints=False)
+        self.assertEqual(result["checkpoints_advanced"], [])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_controlled_audit_records_partial_success_and_failure(self):
+        discovery = self.discover({101: self.item(101, tags="i3v")})
+        sync_result = {
+            "jira_issue_key": "SUP-101", "created": True,
+            "summary": {"failure_count": 1, "posted_comments": 2, "uploaded_attachments": 1},
+        }
+        result, _, _ = self.run_controlled(discovery, self.unattended(101), sync_result=sync_result)
+        audit = json.loads(self.ledger.export_run(sync_service.RUNTIME.run_id).read_text(encoding="utf-8"))
+        controlled = audit["controlled_write"]
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(controlled["issues_created"], ["SUP-101"])
+        self.assertEqual(controlled["comments_posted_or_reconciled"], 2)
+        self.assertEqual(controlled["attachments_uploaded"], 1)
+        self.assertEqual(controlled["final_status"], "completed_with_errors")
+        self.assertEqual(controlled["failed_operations"][0]["work_item_id"], 101)
+
+    def test_created_issue_remains_in_audit_when_mapping_save_fails(self):
+        discovery = self.discover({101: self.item(101, tags="i3v")})
+        unattended = self.unattended(101)
+        runtime_config = Mock(queue_monitor=self.rules, ado_configs=self.configs,
+                              config_path=Path(self.temporary.name) / "config.json",
+                              unattended=unattended)
+        def partial_creation(**_kwargs):
+            self.ledger.set_creation_claim(
+                self.org, "SUP", 101, "SUP", "ado-sup-101", "created_ledger_pending",
+                jira_issue_key="SUP-101", run_id=sync_service.RUNTIME.run_id,
+            )
+            raise RuntimeError("The Jira issue was created but the ledger save failed.")
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+            stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            monitor.return_value.discover.return_value = discovery
+            stack.enter_context(patch.object(sync_service, "_run_sync_once", side_effect=partial_creation))
+            result = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        audit = json.loads(self.ledger.export_run(sync_service.RUNTIME.run_id).read_text(encoding="utf-8"))
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(audit["controlled_write"]["issues_created"], ["SUP-101"])
+        self.assertEqual(audit["controlled_write"]["final_status"], "completed_with_errors")
 
     def test_classifies_terminal_tracking_reassignment_and_reopening(self):
         for item in (103, 104, 105, 106, 107, 108):
@@ -375,14 +717,19 @@ class QueueClassificationTests(unittest.TestCase):
         runtime_config.queue_monitor = self.rules
         runtime_config.ado_configs = self.configs
         runtime_config.config_path = Path(self.temporary.name) / "config.json"
+        runtime_config.unattended = self.unattended(101)
         with patch.object(sync_service.RUNTIME, "config", runtime_config):
             with patch.object(sync_service.RUNTIME, "ledger", self.ledger):
                 with patch.object(sync_service, "QueueMonitor") as monitor:
                     monitor.return_value.discover.return_value = result
                     with patch.object(sync_service, "_run_sync_once", return_value={"summary": {}}) as run:
                         with patch.object(sync_service.jira_client, "create_jira_issue") as create:
-                            preview = sync_service.run_unattended_monitor(preview_only=True)
+                            with patch("builtins.print") as output:
+                                preview = sync_service.run_unattended_monitor(
+                                    preview_only=True, allow_jira_writes=True
+                                )
         self.assertEqual(preview["processed"], 0)
+        self.assertIn("Jira writes disabled", output.call_args_list[0].args[0])
         run.assert_not_called()
         create.assert_not_called()
         self.assertEqual(self.ledger.get_synchronized_work_items(self.org, "SUP"), [])
@@ -404,6 +751,7 @@ class QueueClassificationTests(unittest.TestCase):
         runtime_config.queue_monitor = self.rules
         runtime_config.ado_configs = self.configs
         runtime_config.config_path = Path(self.temporary.name) / "config.json"
+        runtime_config.unattended = self.unattended(101, 103, limit=2)
         with patch.object(sync_service.RUNTIME, "config", runtime_config):
             with patch.object(sync_service.RUNTIME, "ledger", self.ledger):
                 with patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}):
@@ -428,6 +776,7 @@ class QueueClassificationTests(unittest.TestCase):
         runtime_config.queue_monitor = self.rules
         runtime_config.ado_configs = self.configs
         runtime_config.config_path = Path(self.temporary.name) / "config.json"
+        runtime_config.unattended = self.unattended(101)
         with patch.object(sync_service.RUNTIME, "config", runtime_config):
             with patch.object(sync_service.RUNTIME, "ledger", self.ledger):
                 with patch.object(sync_service, "QueueMonitor") as monitor:
@@ -447,6 +796,7 @@ class QueueClassificationTests(unittest.TestCase):
         runtime_config.queue_monitor = self.rules
         runtime_config.ado_configs = self.configs
         runtime_config.config_path = Path(self.temporary.name) / "config.json"
+        runtime_config.unattended = self.unattended(103)
         with patch.object(sync_service.RUNTIME, "config", runtime_config):
             with patch.object(sync_service.RUNTIME, "ledger", self.ledger):
                 with patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}):
@@ -581,6 +931,235 @@ class QueueClassificationTests(unittest.TestCase):
         )
         self.assertEqual(self.ledger.get_event(self.org, 103, "comment", "1", "SUP-103")["status"],
                          "reconciled")
+
+    def test_automatic_new_candidate_creates_once_and_reuses_mapping(self):
+        discovery = self.discover({101: self.item(101, tags="i3v")})
+        runtime_config = Mock(
+            ado_configs=self.configs, queue_monitor=self.rules,
+            config_path=Path(self.temporary.name) / "config.json",
+            update_grouping={"enabled": True}, failure_mode="continue",
+            unattended=self.unattended(101),
+        )
+        item = Mock()
+        item.rev = 3
+        item.fields = {
+            "System.WorkItemType": "Bug", "System.Title": "Test issue",
+            "System.ChangedDate": "2026-12-13T10:00:00Z",
+        }
+        item._links.additional_properties = {"workItemComments": {"href": "https://example.invalid"}}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "session", Mock()))
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+            stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            monitor.return_value.discover.return_value = discovery
+            stack.enter_context(patch.object(sync_service.jira_client, "find_jira_issues_by_label", return_value=[]))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "find_jira_issues_by_authoritative_reference", return_value=[]
+            ))
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_data", return_value=("Item", [], [])))
+            create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue", return_value="SUP-101"))
+            stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=(None, None, item)))
+            stack.enter_context(patch.object(sync_service, "_resolve_jira_issue_type", return_value={"id": "1", "name": "Task"}))
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_create_field_metadata",
+                                             return_value=[{"fieldId": "summary", "required": True}]))
+            connection = stack.enter_context(patch.object(sync_service, "Connection"))
+            connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=[]))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
+            preview = sync_service.run_unattended_monitor(preview_only=True, allow_jira_writes=True)
+            create.assert_not_called()
+            self.assertIsNone(self.ledger.get_created_issue(self.org, 101, "SUP"))
+            first = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+            second = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        self.assertEqual(preview["processed"], 0)
+        self.assertEqual((first["processed"], first["failed"]), (1, 0))
+        self.assertEqual((second["processed"], second["failed"]), (1, 0))
+        create.assert_called_once()
+        self.assertEqual(create.call_args.kwargs["label"], "ado-sup-101")
+        self.assertEqual(self.ledger.get_created_issue(self.org, 101, "SUP")["jira_issue_key"], "SUP-101")
+
+    def test_automatic_missing_field_default_is_blocked_for_review(self):
+        discovery = self.discover({101: self.item(101, tags="i3v")})
+        runtime_config = Mock(
+            ado_configs=self.configs, queue_monitor=self.rules,
+            config_path=Path(self.temporary.name) / "config.json",
+            update_grouping={"enabled": True}, failure_mode="continue",
+            unattended=self.unattended(101),
+        )
+        item = Mock()
+        item.fields = {"System.WorkItemType": "Bug", "System.Title": "Test issue"}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "session", Mock()))
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+            stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            monitor.return_value.discover.return_value = discovery
+            stack.enter_context(patch.object(sync_service.jira_client, "find_jira_issues_by_label", return_value=[]))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "find_jira_issues_by_authoritative_reference", return_value=[]
+            ))
+            stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=(None, None, item)))
+            stack.enter_context(patch.object(sync_service, "_resolve_jira_issue_type", return_value={"id": "1", "name": "Task"}))
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_create_field_metadata", return_value=[
+                {"fieldId": "customfield_42", "name": "Required", "required": True,
+                 "schema": {"type": "option"}, "allowedValues": [{"id": "1", "value": "Allowed"}]}
+            ]))
+            create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue"))
+            result = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        create.assert_not_called()
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(result["controlled_write"]["blocked_review"][0]["work_item_id"], 101)
+        self.assertIsNone(self.ledger.get_created_issue(self.org, 101, "SUP"))
+
+    def test_automatic_tracked_sync_posts_only_new_comment_once(self):
+        self.mapping(103)
+        self.ledger.complete_event(
+            self.org, 103, "comment", "1", "SUP-103", "posted", target_id="jira-old"
+        )
+        discovery = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        runtime_config = Mock(
+            ado_configs=self.configs, queue_monitor=self.rules,
+            config_path=Path(self.temporary.name) / "config.json",
+            update_grouping={"enabled": True}, failure_mode="continue",
+            unattended=self.unattended(103),
+        )
+        item = Mock()
+        item.rev = 3
+        item.fields = {"System.ChangedDate": "2026-12-13T10:00:00Z"}
+        item._links.additional_properties = {"workItemComments": {"href": "https://example.invalid"}}
+        comments = [
+            {"id": 1, "text": "old comment", "createdDate": "2026-12-13T10:00:00Z"},
+            {"id": 2, "text": "new comment", "createdDate": "2026-12-13T10:01:00Z"},
+        ]
+        jira_comments = [{"id": "jira-old", "body": {"type": "text", "text": "old comment"}}]
+
+        def post(_issue, _header, body, *_args, **_kwargs):
+            jira_comments.append({"id": "jira-new", "body": {"type": "text", "text": body}})
+            return {"id": "jira-new"}, "posted"
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+            stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            monitor.return_value.discover.return_value = discovery
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_data",
+                side_effect=lambda *_args: ("Item", [], jira_comments),
+            ))
+            connection = stack.enter_context(patch.object(sync_service, "Connection"))
+            connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=comments))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
+            post_mock = stack.enter_context(patch.object(sync_service, "_post_or_reconcile_comment", side_effect=post))
+            preview = sync_service.run_unattended_monitor(preview_only=True, allow_jira_writes=True)
+            post_mock.assert_not_called()
+            first = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+            second = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        self.assertEqual(preview["processed"], 0)
+        self.assertEqual((first["processed"], first["failed"]), (1, 0))
+        self.assertEqual((second["processed"], second["failed"]), (1, 0))
+        post_mock.assert_called_once()
+        self.assertIn("new comment", post_mock.call_args.args[2])
+        self.assertNotIn("old comment", post_mock.call_args.args[2])
+        self.assertEqual(self.ledger.get_synchronized_work_items(self.org, "SUP")[0]["watermark"]["revision"], 3)
+
+    def test_controlled_failed_comment_is_retried_without_advancing_watermark(self):
+        self.mapping(103)
+        discovery = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        runtime_config = Mock(
+            ado_configs=self.configs, queue_monitor=self.rules,
+            config_path=Path(self.temporary.name) / "config.json",
+            update_grouping={"enabled": True}, failure_mode="continue",
+            unattended=self.unattended(103),
+        )
+        item = Mock()
+        item.rev = 3
+        item.fields = {"System.ChangedDate": "2026-12-13T10:00:00Z"}
+        item._links.additional_properties = {"workItemComments": {"href": "https://example.invalid"}}
+        comments = [{"id": 2, "text": "retry me", "createdDate": "2026-12-13T10:01:00Z"}]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+            stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            monitor.return_value.discover.return_value = discovery
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_data",
+                                             return_value=("Item", [], [])))
+            connection = stack.enter_context(patch.object(sync_service, "Connection"))
+            connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=comments))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
+            post = stack.enter_context(patch.object(
+                sync_service, "_post_or_reconcile_comment",
+                side_effect=[RuntimeError("temporary failure"), ({"id": "jira-new"}, "posted")],
+            ))
+            failed = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+            self.assertEqual(failed["failed"], 1)
+            self.assertIsNone(self.ledger.get_synchronized_work_items(self.org, "SUP")[0]["watermark"])
+            recovered = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        self.assertEqual(recovered["failed"], 0)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_args_list[0].args[5], post.call_args_list[1].args[5])
+        self.assertEqual(self.ledger.get_synchronized_work_items(self.org, "SUP")[0]["watermark"]["revision"], 3)
+
+    def test_work_item_limit_does_not_truncate_pending_comments(self):
+        self.mapping(103)
+        discovery = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        runtime_config = Mock(
+            ado_configs=self.configs, queue_monitor=self.rules,
+            config_path=Path(self.temporary.name) / "config.json",
+            update_grouping={"enabled": False}, failure_mode="continue",
+            unattended=self.unattended(103),
+        )
+        item = Mock()
+        item.rev = 3
+        item.fields = {"System.ChangedDate": "2026-12-13T10:00:00Z"}
+        item._links.additional_properties = {"workItemComments": {"href": "https://example.invalid"}}
+        comments = [{"id": number, "text": f"comment {number}",
+                     "createdDate": f"2026-12-13T10:0{number}:00Z"} for number in (1, 2, 3)]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+            stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            monitor.return_value.discover.return_value = discovery
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_data",
+                                             return_value=("Item", [], [])))
+            connection = stack.enter_context(patch.object(sync_service, "Connection"))
+            connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=comments))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
+            post = stack.enter_context(patch.object(
+                sync_service, "_post_or_reconcile_comment",
+                side_effect=[({"id": f"jira-{number}"}, "posted") for number in (1, 2, 3)],
+            ))
+            result = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        self.assertEqual((result["processed"], result["failed"]), (1, 0))
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(result["controlled_write"]["comments_posted_or_reconciled"], 3)
 
     def test_interrupted_group_is_backfilled_only_after_approval(self):
         runtime_config = Mock()

@@ -373,6 +373,7 @@ def _settings_menu():
         print("7. Add Support Queue Rule")
         print("8. Configure Unattended Monitoring")
         print("9. View Changelog")
+        print("10. Configure Jira issue-type and field defaults")
         print("0. Return to Main Menu")
         try:
             selection = get_prompt_input("Select an option: ").strip()
@@ -530,6 +531,9 @@ def _settings_menu():
                     print_error("Enter a positive whole number of hours.")
         elif selection == "9":
             view_changelog()
+        elif selection == "10":
+            from sync_service import configure_jira_mapping
+            configure_jira_mapping()
         elif selection == "0":
             return
         else:

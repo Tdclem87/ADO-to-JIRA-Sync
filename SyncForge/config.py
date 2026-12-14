@@ -152,7 +152,7 @@ def load_run_state():
         RUNTIME.run_state.update(saved_state)
 
 
-def configure_logging():
+def configure_logging(console_level=logging.NOTSET):
     LOG_DIR.mkdir(exist_ok=True)
     logger = RUNTIME.logger
     if logger.handlers:
@@ -175,6 +175,7 @@ def configure_logging():
     handler.addFilter(SessionLogFilter())
     logger.addHandler(handler)
     console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setLevel(console_level)
     console_handler.setFormatter(
         ColoredConsoleFormatter(
             "%(levelname)s: %(message)s",
@@ -213,6 +214,46 @@ def get_required_environment_variable(name):
     if not value:
         raise RuntimeError(f"Required environment variable '{name}' is not set.")
     return value
+
+
+def validate_controlled_write(unattended):
+    controlled = unattended.get("controlled_write", {})
+    if not isinstance(controlled, dict):
+        raise ValueError("unattended.controlled_write must be an object.")
+    enabled = controlled.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("unattended.controlled_write.enabled must be a boolean.")
+    limit = controlled.get("max_work_items_per_run", 1)
+    if type(limit) is not int or limit < 1:
+        raise ValueError("unattended.controlled_write.max_work_items_per_run must be a positive integer.")
+    allowlist = controlled.get("allowlist", [])
+    if not isinstance(allowlist, list):
+        raise ValueError("unattended.controlled_write.allowlist must be an array.")
+    normalized = []
+    for entry in allowlist:
+        if not isinstance(entry, dict):
+            raise ValueError("Each controlled-write allowlist entry must be an object.")
+        organization, project, item_id = (
+            entry.get("organization"), entry.get("project"), entry.get("work_item_id")
+        )
+        if not isinstance(organization, str) or not organization.strip():
+            raise ValueError("Each controlled-write allowlist entry requires an organization.")
+        if "://" in organization:
+            parsed = urlparse(organization.strip())
+            if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+                raise ValueError("Controlled-write organization URLs must not contain credentials, query strings, or fragments.")
+        if not isinstance(project, str) or not project.strip():
+            raise ValueError("Each controlled-write allowlist entry requires a project.")
+        if isinstance(item_id, bool) or not isinstance(item_id, (int, str)):
+            raise ValueError("Each controlled-write allowlist entry requires a positive work_item_id.")
+        item_id = str(item_id).strip()
+        if not item_id.isascii() or not item_id.isdigit() or int(item_id) < 1:
+            raise ValueError("Each controlled-write allowlist entry requires a positive work_item_id.")
+        normalized.append({
+            "organization": organization.strip(), "project": project.strip(),
+            "work_item_id": str(int(item_id)),
+        })
+    return {"enabled": enabled, "max_work_items_per_run": limit, "allowlist": normalized}
 
 
 def load_configuration():
@@ -275,6 +316,9 @@ def load_configuration():
         unattended = configuration.get("unattended", {})
         if not isinstance(unattended, dict):
             raise ValueError("unattended must be an object.")
+        if not isinstance(unattended.get("allow_jira_writes", False), bool):
+            raise ValueError("unattended.allow_jira_writes must be a boolean.")
+        validate_controlled_write(unattended)
     except (KeyError, TypeError, AttributeError) as error:
         raise RuntimeError(
             "Configuration must include ado_configs and jira settings."
@@ -700,7 +744,7 @@ def add_queue_monitor_rule():
     )
 
 
-def save_jira_issue_type_mapping(prefix, ado_work_item_type, jira_issue_type):
+def save_jira_issue_type_mapping(prefix, ado_work_item_type, jira_issue_type, field_defaults=None):
     try:
         configuration = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         ado_configs = configuration["ado_configs"]
@@ -718,7 +762,29 @@ def save_jira_issue_type_mapping(prefix, ado_work_item_type, jira_issue_type):
         raise RuntimeError(
             f"jira_issue_type_mappings for {configured_prefix} must be an object."
         )
-    mappings[ado_work_item_type] = jira_issue_type
+    existing_types = [
+        key for key in mappings if isinstance(key, str) and key.casefold() == ado_work_item_type.casefold()
+    ]
+    if len(existing_types) > 1:
+        raise RuntimeError(f"Ambiguous Jira issue-type mappings for {ado_work_item_type}.")
+    existing_type = existing_types[0] if existing_types else ado_work_item_type
+    mappings[existing_type] = jira_issue_type
+    if field_defaults is not None:
+        defaults = prefix_config.setdefault("jira_create_field_defaults", {})
+        if not isinstance(defaults, dict):
+            raise RuntimeError(f"jira_create_field_defaults for {configured_prefix} must be an object.")
+        ado_keys = [key for key in defaults if isinstance(key, str) and key.casefold() == ado_work_item_type.casefold()]
+        if len(ado_keys) > 1:
+            raise RuntimeError(f"Ambiguous Jira field defaults for {ado_work_item_type}.")
+        ado_key = ado_keys[0] if ado_keys else ado_work_item_type
+        type_defaults = defaults.setdefault(ado_key, {})
+        if not isinstance(type_defaults, dict):
+            raise RuntimeError(f"Jira field defaults for {ado_work_item_type} must be an object.")
+        jira_keys = [key for key in type_defaults if isinstance(key, str) and key.casefold() == jira_issue_type.casefold()]
+        if len(jira_keys) > 1:
+            raise RuntimeError(f"Ambiguous Jira field defaults for {jira_issue_type}.")
+        jira_key = jira_keys[0] if jira_keys else jira_issue_type
+        type_defaults[jira_key] = field_defaults
     temporary_path = CONFIG_PATH.with_suffix(".tmp")
     temporary_path.write_text(
         json.dumps(configuration, indent=2) + "\n",
@@ -726,6 +792,8 @@ def save_jira_issue_type_mapping(prefix, ado_work_item_type, jira_issue_type):
     )
     temporary_path.replace(CONFIG_PATH)
     RUNTIME.config.ado_configs[configured_prefix]["jira_issue_type_mappings"] = mappings
+    if field_defaults is not None:
+        RUNTIME.config.ado_configs[configured_prefix]["jira_create_field_defaults"] = defaults
 
 
 def view_readme():

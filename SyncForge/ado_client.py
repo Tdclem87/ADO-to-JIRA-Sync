@@ -8,26 +8,63 @@ from network import call_with_retry
 
 
 def list_ado_projects(organization_url, pat):
+    names = []
+    seen = set()
+    continuation_token = None
+    seen_tokens = set()
+    while True:
+        params = {"api-version": "7.1", "$top": 100}
+        if continuation_token:
+            params["continuationToken"] = continuation_token
+        response = call_with_retry(
+            RUNTIME.session.get,
+            f"{organization_url.rstrip('/')}/_apis/projects",
+            params=params,
+            auth=("", pat),
+            timeout=30,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("value"), list):
+            raise RuntimeError("Azure DevOps returned an invalid project list.")
+        for project in payload["value"]:
+            if not isinstance(project, dict) or not isinstance(project.get("name"), str) or not project["name"].strip():
+                raise RuntimeError("Azure DevOps returned an invalid project name.")
+            name = project["name"].strip()
+            if name.casefold() not in seen:
+                seen.add(name.casefold())
+                names.append(name)
+        continuation_token = response.headers.get("x-ms-continuationtoken")
+        if not continuation_token:
+            break
+        if continuation_token in seen_tokens:
+            raise RuntimeError("Azure DevOps repeated a project continuation token.")
+        seen_tokens.add(continuation_token)
+    return sorted(names, key=str.casefold)
+
+
+def list_ado_work_item_types(organization_url, project, pat):
     response = call_with_retry(
         RUNTIME.session.get,
-        f"{organization_url.rstrip('/')}/_apis/projects",
-        params={"api-version": "7.1", "$top": 100},
+        f"{organization_url.rstrip('/')}/{quote(project, safe='')}/_apis/wit/workitemtypes",
+        params={"api-version": "7.1"},
         auth=("", pat),
         timeout=30,
     )
     response.raise_for_status()
     payload = response.json()
-    projects = payload.get("value", []) if isinstance(payload, dict) else []
+    if not isinstance(payload, dict) or not isinstance(payload.get("value"), list):
+        raise RuntimeError("Azure DevOps returned an invalid work-item type list.")
     names = []
     seen = set()
-    for project in projects:
-        if not isinstance(project, dict):
-            continue
-        name = project.get("name")
-        if name and str(name).strip() and str(name).strip().casefold() not in seen:
-            normalized = str(name).strip()
-            seen.add(normalized.casefold())
-            names.append(normalized)
+    for item in payload["value"]:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
+            raise RuntimeError("Azure DevOps returned an invalid work-item type name.")
+        name = item["name"].strip()
+        if name.casefold() in seen:
+            raise RuntimeError("Azure DevOps returned ambiguous work-item type names.")
+        seen.add(name.casefold())
+        names.append(name)
     return sorted(names, key=str.casefold)
 
 

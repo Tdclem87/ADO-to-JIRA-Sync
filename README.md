@@ -251,7 +251,13 @@ From the main menu, select **Create Jira Ticket from ADO**, select the configure
 
 The generated Jira Summary uses the ADO work-item type, ID, and title, for example `PBI 510626 - MPI Registration - IRP Reporting regarding USD-related fields`. The Description includes a link to the ADO work item, its Description, and Acceptance Criteria when that standard ADO field is populated. ADO description formatting such as headings, emphasis, links, and nested or ordered lists is preserved in Jira.
 
-If an ADO work-item type has not been mapped for the selected Jira project, the tool lists the available Jira issue types and asks which one to use. It saves the mapping in `config.json` for future tickets. Before creating the ticket, review the project, issue type, summary, description, and duplicate-prevention label; answer `yes` or `no` (`y` and `n` are accepted) to confirm. If Jira rejects creation because a required field is missing, the tool displays the field error and any available choices in red, prompts in green for the value, and retries. The existing sync preflight and confirmation then run for comments, attachments, state, and field updates. If you decline that later sync, the created Jira ticket is kept and its key is shown so you can sync it later.
+If an ADO work-item type has not been mapped for the selected Jira project, the tool lists available Jira issue types and required fields. Select valid values, review the summary, and explicitly approve saving the mapping in `config.json`. Alternatively, choose **Configure Jira issue-type mappings** in Settings to configure it without creating a ticket. Select an ADO project and work-item type from the discovered numbered lists; a work-item ID is not a type. This discovery requires the organization's ADO PAT. `B` goes back; `0` or `Q` cancels without saving.
+
+Before creating a ticket, SyncForge retrieves current Jira creation metadata and validates the approved defaults. Missing mappings, missing or invalid required values, unsupported field schemas, and metadata failures block creation. Supported configured defaults include text, numbers, select options, and arrays of select options; Jira-provided defaults can satisfy required fields. Custom field and option IDs vary by Jira instance; use the interactive selection rather than copying IDs from another installation. The existing interactive recovery handles Jira required-field errors after a rejected creation request, but recovery values are not automatically saved.
+
+Before creating the ticket, review the project, issue type, summary, description, and duplicate-prevention label; answer `yes` or `no` (`y` and `n` are accepted) to confirm. The existing sync preflight and confirmation then run for comments, attachments, state, and field updates. If you decline that later sync, the created Jira ticket is kept and its key is shown so you can sync it later.
+
+Unattended execution never prompts or guesses defaults. It validates metadata immediately before creation, records `jira_create_validation` decisions with review details in the audit, and blocks invalid items for review. Queue preview checks issue-type mappings but does not validate Jira required-field metadata; a mapped candidate may still require review at write-time preflight. Existing controlled-write authorization remains mandatory.
 
 Additional jurisdiction-specific fields can be added to the selected prefix in `config.json`. Add this as an entry inside the existing `ado_configs` object. Use each ADO field's reference name and the section label to show in Jira:
 
@@ -271,6 +277,18 @@ Additional jurisdiction-specific fields can be added to the selected prefix in `
 ```
 
 Keep any existing issue-type mappings in that prefix's `jira_issue_type_mappings` object. The standard `Microsoft.VSTS.Common.AcceptanceCriteria` field is included automatically when present; `jira_description_fields` is for additional jurisdiction-specific fields.
+
+Approved Jira defaults are stored within the same prefix, scoped to ADO type and Jira issue type. This is illustrative only: field and option IDs must be obtained from your Jira metadata.
+
+```json
+"jira_create_field_defaults": {
+  "Feature": {
+    "Change": {
+      "customfield_12345": {"id": "10001"}
+    }
+  }
+}
+```
 
 After you enter a Jira issue key, the script automatically loads and displays the Jira title/summary and selected ADO work item ID. It extracts the first standalone number with at least four digits; for example, `196236 - IRP-PRIO-INC000037757282 - Error message` and `BUG 522880 - MPI Registration` produce ADO IDs `196236` and `522880`, while the embedded incident number is ignored. If no four-or-more-digit number is found, the run stops instead of asking for a replacement ID. Detailed retrieval logs and the safety preflight are always shown. The preflight identifies the target Jira issue and source organizations, lists the comments, status changes, field values, and attachment URLs/dispositions planned for posting, and warns about oversized, unknown-size, and very large text values. Large comments and field values are sent in full rather than silently truncated; Jira rejection is reported as a failed item. The script then asks whether to post the planned updates to Jira; answer `yes` or `no` (`y` and `n` are accepted) to continue or cancel without Jira changes.
 
@@ -344,7 +362,7 @@ Add a `queue_monitor` object to `config.json`:
 - `project` is the exact Azure DevOps Team Project name. Use `projects` as an array for several projects.
 - The rule wizard discovers project names from each configured organization's URL and PAT, then presents them as a numbered list. Enter comma-separated numbers or names. If discovery is unavailable, enter project names manually.
 - `jurisdiction` is an optional label for reporting and review, such as a business unit or legal jurisdiction. It does not filter ADO queries.
-- `assigned_users` accepts ADO display names or identity values. Matching is case-insensitive and partial by default. Use `*` for limited wildcards, up to two per value (`Tim*`, `*Clements`, or `*vertical*`).
+- `assigned_users` matches ADO display names, `uniqueName`, and identity `id` case-insensitively and partially. Two-word alphabetic names also match reversed display names such as `Clements, Tim (MPBSDP)` for `Tim Clements`; this extra match requires both names exactly. Use `*` for limited wildcards, up to two per value (`Tim*`, `*Clements`, or `*vertical*`); wildcard order is unchanged.
 - `tags` uses case-insensitive partial matching, except that `i3v` matches the exact tag `i3v`, not `i3verticals`. Configure `i3v*` or both tags explicitly to match both. Use `*` for limited wildcards, up to two per value. Azure DevOps `CONTAINS` is a discovery prefilter; the app verifies the final match locally.
 - `monitor_changed_since_checkpoint` is the changed-date rule. It discovers items modified after the saved checkpoint for that organization/project scope.
 - Previously synchronized items are monitored regardless of state, assignment, tags, or the legacy `include_synchronized` setting. They are discovered from existing ledger mappings and synchronized-event history.
@@ -505,11 +523,22 @@ Automated discovery without Jira writes:
 py ".\SyncForge\syncforge.py" --automated --verbose
 ```
 
-Automated Jira writes require both command-line approval and configuration approval:
+Automated Jira writes require command-line approval, configuration approval, and an enabled controlled-write allowlist:
 
 ```json
 "unattended": {
   "allow_jira_writes": true,
+  "controlled_write": {
+    "enabled": true,
+    "max_work_items_per_run": 1,
+    "allowlist": [
+      {
+        "organization": "MPI-Production",
+        "project": "Business Functions",
+        "work_item_id": 123456
+      }
+    ]
+  },
   "lock_stale_seconds": 86400
 }
 ```
@@ -520,7 +549,11 @@ Then run:
 py ".\SyncForge\syncforge.py" --automated --allow-jira-writes --quiet
 ```
 
-`--config C:\path\config.json` selects an alternate configuration. `--preview-only` always disables Jira writes even if automation settings permit writes. Exit codes are `0` for success, `1` for failure, `2` for an overlapping active run, and `130` for interruption.
+`--config C:\path\config.json` selects an alternate configuration. Both write flags must be JSON booleans. Controlled writes are disabled by default, and an empty allowlist never permits writes. Each entry must match the organization, project, and work-item ID: use the configured organization prefix, its full URL, or the organization name in a standard Azure DevOps Services URL. Names and project comparisons are case-insensitive; ambiguous organization aliases do not match. Work-item IDs alone never authorize writes. At most one eligible item is attempted by default; raising the positive integer limit does not truncate that item's events.
+
+Before each item, SyncForge reloads configuration and re-runs discovery without advancing checkpoints. Changed configuration, incomplete discovery, changed eligibility, or a changed/ambiguous Jira mapping blocks the write. Review-required, terminal untracked, and unchanged tracked candidates are not written; tracked closed items remain eligible. The audit JSON includes `controlled_write` scopes, skips, item outcomes, failures, and status alongside the existing records. Posted-or-reconciled counters can include reconciliation of a prior uncertain write.
+
+`--preview-only` always disables Jira writes even if automation settings permit writes. `--quiet` suppresses routine unattended output while warnings and errors remain visible. Exit codes are `0` for success, `1` for failure, `2` for an overlapping active run, and `130` for interruption.
 
 The unattended lock is stored beside `sync_ledger.sqlite3` as `syncforge.lock`. It records PID and start time. A live PID prevents overlap; stale or unknown lock records are recovered after the configured stale timeout.
 
@@ -528,7 +561,7 @@ Test manually before scheduling:
 
 1. Run `--preview-only --verbose` and confirm candidate IDs, reasons, credentials, and API errors.
 2. Run `--automated --quiet` while write approval remains disabled and confirm discovery-only behavior.
-3. Enable `unattended.allow_jira_writes` and add `--allow-jira-writes`.
+3. Configure the explicit allowlist, enable both `unattended.allow_jira_writes` and `unattended.controlled_write.enabled`, and add `--allow-jira-writes`.
 4. Use a non-production Jira project or test ADO items for the first controlled write test.
 5. Verify the ledger, run state, audit JSON, and logs after the run.
 
@@ -540,7 +573,7 @@ The unattended settings are also available under **6. Settings & Configuration**
 - Require typed `ENABLE` confirmation before enabling writes
 - View and change the stale-lock timeout
 
-The UI change is stored in `config.json`. Scheduled execution still requires the matching `--allow-jira-writes` CLI flag; the UI setting alone does not permit Jira writes.
+The UI change is stored in `config.json`. Scheduled execution still requires the matching `--allow-jira-writes` CLI flag and an enabled, nonempty controlled-write allowlist; the UI setting alone does not permit Jira writes. Configure the allowlist in `config.json`.
 
 ## Security guidance
 

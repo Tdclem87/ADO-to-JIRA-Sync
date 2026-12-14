@@ -1,7 +1,9 @@
 {
   "ado_configs": {
     "ORG1": {
-      "organization_url": "https://dev.azure.com/your-organization-1"
+      "organization_url": "https://dev.azure.com/your-organization-1",
+      "jira_issue_type_mappings": {},
+      "jira_create_field_defaults": {}
     },
     "ORG2": {
       "organization_url": "https://dev.azure.com/your-organization-2"
@@ -63,6 +65,11 @@
   },
   "unattended": {
     "allow_jira_writes": false,
+    "controlled_write": {
+      "enabled": false,
+      "max_work_items_per_run": 1,
+      "allowlist": []
+    },
     "lock_stale_seconds": 86400
   }
 }

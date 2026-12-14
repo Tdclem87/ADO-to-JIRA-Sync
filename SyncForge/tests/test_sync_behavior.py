@@ -295,6 +295,24 @@ class WorkItemLinkTests(unittest.TestCase):
 
 
 class UnattendedRunTests(unittest.TestCase):
+    def test_overlapping_run_records_blocked_final_status(self):
+        runtime_config = Mock(unattended={"lock_stale_seconds": 86400})
+        ledger = Mock()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(cli.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(cli.RUNTIME, "session", Mock()))
+            stack.enter_context(patch.object(cli, "SyncLedger", return_value=ledger))
+            stack.enter_context(patch.object(cli, "configure_logging"))
+            stack.enter_context(patch.object(cli, "load_configuration"))
+            state = stack.enter_context(patch.object(cli, "update_run_state"))
+            lock = stack.enter_context(patch.object(cli, "ExecutionLock"))
+            lock.return_value.acquire.return_value = None
+            with redirect_stdout(io.StringIO()), patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(cli.main(["--automated"]), 2)
+        self.assertEqual(state.call_args.args[0], "blocked")
+        self.assertEqual(ledger.record_decision.call_args.kwargs["decision"], "blocked")
+        ledger.export_run.assert_called_once()
+
     def test_lock_prevents_overlapping_run(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             lock_path = Path(temporary_directory) / "sync.lock"
@@ -328,6 +346,107 @@ class UnattendedRunTests(unittest.TestCase):
         args = parser.parse_args(["--automated"])
         self.assertTrue(args.automated)
         self.assertFalse(args.allow_jira_writes)
+
+    def test_unattended_write_approval_must_be_boolean(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "config.json"
+            for value in ("false", "true", 1, None):
+                with self.subTest(value=value):
+                    path.write_text(json.dumps({
+                        "ado_configs": {},
+                        "jira": {"base_url": "https://jira.example.invalid", "email": "test@example.invalid"},
+                        "unattended": {"allow_jira_writes": value},
+                    }), encoding="utf-8")
+                    with patch.object(config, "CONFIG_PATH", path):
+                        with self.assertRaisesRegex(RuntimeError, "allow_jira_writes.*boolean"):
+                            config.load_configuration()
+
+    def test_controlled_write_configuration_rejects_malformed_authorization(self):
+        invalid = [
+            {"enabled": "true"}, {"enabled": True, "max_work_items_per_run": True},
+            {"enabled": True, "max_work_items_per_run": 0},
+            {"enabled": True, "allowlist": "SUP"},
+            {"enabled": True, "allowlist": [{"organization": "SUP", "project": "Support"}]},
+            {"enabled": True, "allowlist": [{"organization": "SUP", "project": "Support", "work_item_id": True}]},
+            {"enabled": True, "allowlist": [{"organization": "https://user:token@example.invalid/org",
+                                            "project": "Support", "work_item_id": 1}]},
+        ]
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                config.validate_controlled_write({"controlled_write": value})
+        self.assertEqual(config.validate_controlled_write({}), {
+            "enabled": False, "max_work_items_per_run": 1, "allowlist": [],
+        })
+
+    def test_preview_overrides_write_flags_and_reports_writes_disabled(self):
+        args = cli.build_parser().parse_args(
+            ["--automated", "--allow-jira-writes", "--preview-only"]
+        )
+        runtime_config = Mock(unattended={"allow_jira_writes": True})
+        ledger = Mock()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(cli, "load_configuration"))
+            stack.enter_context(patch.object(cli.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(cli.RUNTIME, "session", Mock()))
+            stack.enter_context(patch.object(cli.RUNTIME, "ledger", ledger))
+            monitor = stack.enter_context(patch.object(
+                cli, "run_unattended_monitor", return_value={"failed": 0}
+            ))
+            state = stack.enter_context(patch.object(cli, "update_run_state"))
+            self.assertEqual(cli._run_unattended(args), 0)
+        monitor.assert_called_once_with(preview_only=True, allow_jira_writes=False)
+        self.assertFalse(state.call_args.kwargs["jira_writes"])
+        self.assertFalse(ledger.record_decision.call_args.kwargs["details"]["jira_writes"])
+
+    def test_write_authorization_requires_both_flags(self):
+        cases = [
+            (["--automated"], False, (True, False)),
+            (["--automated"], True, (True, False)),
+            (["--automated", "--allow-jira-writes"], False, None),
+            (["--automated", "--allow-jira-writes"], True, (False, True)),
+            (["--automated", "--allow-jira-writes", "--preview-only"], False, (True, False)),
+        ]
+        for arguments, configured, expected in cases:
+            with self.subTest(arguments=arguments, configured=configured), ExitStack() as stack:
+                args = cli.build_parser().parse_args(arguments)
+                stack.enter_context(patch.object(cli, "load_configuration"))
+                stack.enter_context(patch.object(
+                    cli.RUNTIME, "config", Mock(unattended={"allow_jira_writes": configured})
+                ))
+                stack.enter_context(patch.object(cli.RUNTIME, "session", Mock()))
+                stack.enter_context(patch.object(cli.RUNTIME, "ledger", Mock()))
+                stack.enter_context(patch.object(cli, "update_run_state"))
+                monitor = stack.enter_context(patch.object(
+                    cli, "run_unattended_monitor", return_value={"failed": 0}
+                ))
+                stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+                if expected is None:
+                    with self.assertRaisesRegex(RuntimeError, "require"):
+                        cli._run_unattended(args)
+                    monitor.assert_not_called()
+                else:
+                    self.assertEqual(cli._run_unattended(args), 0)
+                    monitor.assert_called_once_with(
+                        preview_only=expected[0], allow_jira_writes=expected[1]
+                    )
+
+    def test_quiet_unattended_suppresses_informational_stdout(self):
+        args = cli.build_parser().parse_args(["--automated", "--quiet"])
+        runtime_config = Mock(unattended={"allow_jira_writes": False})
+        output = io.StringIO()
+        def discovery(**_kwargs):
+            print("Informational discovery output")
+            return {"failed": 0}
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(cli, "load_configuration"))
+            stack.enter_context(patch.object(cli.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(cli.RUNTIME, "session", Mock()))
+            stack.enter_context(patch.object(cli.RUNTIME, "ledger", Mock()))
+            stack.enter_context(patch.object(cli, "run_unattended_monitor", side_effect=discovery))
+            stack.enter_context(patch.object(cli, "update_run_state"))
+            stack.enter_context(redirect_stdout(output))
+            self.assertEqual(cli._run_unattended(args), 0)
+        self.assertNotIn("Informational discovery output", output.getvalue())
 
 
 class MainMenuTests(unittest.TestCase):
@@ -408,6 +527,7 @@ class MainMenuTests(unittest.TestCase):
     def test_ado_project_discovery_lists_project_names(self):
         response = Mock()
         response.raise_for_status.return_value = None
+        response.headers = {}
         response.json.return_value = {
             "value": [
                 {"name": "Business Functions"},
@@ -423,6 +543,35 @@ class MainMenuTests(unittest.TestCase):
                 "pat",
             )
         self.assertEqual(projects, ["Business Functions", "MPI Platform"])
+
+    def test_ado_project_discovery_follows_continuation_token(self):
+        first = Mock(headers={"x-ms-continuationtoken": "next"})
+        first.json.return_value = {"value": [{"name": "First"}]}
+        second = Mock(headers={})
+        second.json.return_value = {"value": [{"name": "Second"}]}
+        session = Mock()
+        session.get.side_effect = [first, second]
+        with patch.object(ado_client.RUNTIME, "session", session):
+            projects = ado_client.list_ado_projects("https://example.invalid", "token")
+        self.assertEqual(projects, ["First", "Second"])
+        self.assertEqual(session.get.call_args.kwargs["params"]["continuationToken"], "next")
+
+    def test_ado_type_discovery_encodes_project_and_rejects_invalid_metadata(self):
+        response = Mock(headers={})
+        response.json.return_value = {"value": [{"name": "Feature"}, {"name": "Bug"}]}
+        session = Mock()
+        session.get.return_value = response
+        with patch.object(ado_client.RUNTIME, "session", session):
+            result = ado_client.list_ado_work_item_types("https://example.invalid/org", "IRP Modernization", "token")
+            self.assertEqual(result, ["Bug", "Feature"])
+            self.assertEqual(session.get.call_args.args[0],
+                             "https://example.invalid/org/IRP%20Modernization/_apis/wit/workitemtypes")
+            response.json.return_value = {"value": [{"name": "Feature"}, {"name": "feature"}]}
+            with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                ado_client.list_ado_work_item_types("https://example.invalid/org", "IRP Modernization", "token")
+            response.json.return_value = {}
+            with self.assertRaisesRegex(RuntimeError, "invalid"):
+                ado_client.list_ado_work_item_types("https://example.invalid/org", "IRP Modernization", "token")
 
     def test_queue_rule_wizard_can_select_discovered_project(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -1051,6 +1200,7 @@ class ConfigurationSetupTests(unittest.TestCase):
         field_metadata = {
             "fieldId": "customfield_10546",
             "name": "Celtic Change Type",
+            "required": False,
             "schema": {"type": "option"},
             "allowedValues": [
                 {"id": "7", "value": "Customer Change"},
@@ -1124,6 +1274,7 @@ class ConfigurationSetupTests(unittest.TestCase):
             {
                 "fieldId": "customfield_10546",
                 "name": "Celtic Change Type",
+                "required": False,
                 "schema": {"type": "option"},
                 "allowedValues": [
                     {"id": "7", "value": "Customer Change"},
@@ -1323,7 +1474,11 @@ class ConfigurationSetupTests(unittest.TestCase):
             save_mapping = stack.enter_context(
                 patch.object(sync_service, "save_jira_issue_type_mapping")
             )
-            stack.enter_context(patch("builtins.input", return_value="change"))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_create_field_metadata",
+                return_value=[{"fieldId": "summary", "required": True}],
+            ))
+            stack.enter_context(patch("builtins.input", side_effect=["change", "yes"]))
             with redirect_stdout(io.StringIO()):
                 issue_type = sync_service._resolve_jira_issue_type(
                     "MBSD",
@@ -1333,7 +1488,7 @@ class ConfigurationSetupTests(unittest.TestCase):
 
         self.assertEqual(issue_type["id"], "10002")
         save_mapping.assert_called_once_with(
-            "MBSD", "Product Backlog Item", "Change"
+            "MBSD", "Product Backlog Item", "Change", {}
         )
 
     def test_new_jira_issue_description_includes_acceptance_criteria(self):
@@ -1600,6 +1755,10 @@ class ConfigurationSetupTests(unittest.TestCase):
                     return_value={"id": "10002", "name": "Change"},
                 )
             )
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_create_field_metadata",
+                return_value=[{"fieldId": "summary", "required": True}],
+            ))
             stack.enter_context(
                 patch.object(sync_service, "_confirm_jira_issue_creation", return_value=True)
             )
@@ -1673,12 +1832,16 @@ class ConfigurationSetupTests(unittest.TestCase):
                     return_value=[{"id": "10002", "name": "Change"}],
                 )
             )
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_create_field_metadata",
+                return_value=[{"fieldId": "summary", "required": True}],
+            ))
             stack.enter_context(
                 patch.object(sync_service, "save_jira_issue_type_mapping")
             )
             stack.enter_context(patch.object(sync_service, "update_run_state"))
             stack.enter_context(
-                patch("builtins.input", side_effect=["Change", "no"])
+                patch("builtins.input", side_effect=["Change", "yes", "no"])
             )
             create_issue = stack.enter_context(
                 patch.object(sync_service.jira_client, "create_jira_issue")
@@ -1966,6 +2129,233 @@ class ConfigurationSetupTests(unittest.TestCase):
         )
         self.assertEqual(read_prefix.call_count, 3)
         self.assertEqual(read_other_values.call_count, 4)
+
+
+class JiraCreateMappingTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = Path(self.temporary.name)
+        self.path = root / "config.json"
+        self.configuration = {
+            "ado_configs": {
+                "ONSD": {"organization_url": "https://example.invalid/org"},
+                "OTHER": {"organization_url": "https://example.invalid/other"},
+            },
+            "jira": {"base_url": "https://jira.example.invalid", "email": "test@example.invalid"},
+            "unrelated": {"preserve": [1, 2]},
+        }
+        self.path.write_text(json.dumps(self.configuration), encoding="utf-8")
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(config, "CONFIG_PATH", self.path))
+        self.stack.enter_context(patch.object(sync_service.RUNTIME, "config", None))
+        self.stack.enter_context(patch.object(sync_service.RUNTIME, "session", None))
+        self.ledger = SyncLedger(root / "ledger.sqlite3", root / "audit")
+        self.addCleanup(self.ledger.close)
+        self.stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+        config.load_configuration()
+        self.metadata = [
+            {"fieldId": "project", "required": True, "schema": {"type": "project"}},
+            {"fieldId": "issuetype", "required": True, "schema": {"type": "issuetype"}},
+            {"fieldId": "summary", "required": True, "schema": {"type": "string"}},
+            {"fieldId": "customfield_42", "name": "Celtic Type", "required": True,
+             "schema": {"type": "option"},
+             "allowedValues": [{"id": "1", "value": "Upgrade"}, {"id": "2", "value": "Repair"}]},
+        ]
+        self.stack.enter_context(patch.object(
+            jira_client, "get_jira_project_issue_types",
+            return_value=[{"id": "10", "name": "Change"}, {"id": "11", "name": "Task"}],
+        ))
+        self.stack.enter_context(patch.object(
+            jira_client, "get_jira_issue_create_field_metadata", return_value=self.metadata,
+        ))
+
+    def create_context(self):
+        self.stack.enter_context(patch.object(jira_client, "find_jira_issues_by_label", return_value=[]))
+        item = Mock()
+        item.fields = {"System.WorkItemType": "Feature", "System.Title": "Test"}
+        self.stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=({}, None, item)))
+        return self.stack.enter_context(patch.object(jira_client, "create_jira_issue", return_value="ONSD-1"))
+
+    def test_settings_wizard_retries_work_item_id_and_saves_selected_type(self):
+        create = self.stack.enter_context(patch.object(jira_client, "create_jira_issue"))
+        projects = self.stack.enter_context(patch.object(ado_client, "list_ado_projects", return_value=["IRP Modernization"]))
+        types = self.stack.enter_context(patch.object(ado_client, "list_ado_work_item_types", return_value=["Bug", "Feature"]))
+        self.stack.enter_context(patch.dict(os.environ, {"AZDO_ONSD_PAT": "test-token", "JIRA_API_TOKEN": "test-token"}))
+        with patch("builtins.input", side_effect=["ONSD", "1", "207787", "2", "1", "1", "yes"]):
+            with redirect_stdout(io.StringIO()) as output:
+                sync_service.configure_jira_mapping()
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertIn("2. Feature", output.getvalue())
+        self.assertIn("Choose one of the listed numbers or names", output.getvalue())
+        self.assertEqual(saved["ado_configs"]["ONSD"]["jira_issue_type_mappings"], {"Feature": "Change"})
+        self.assertEqual(saved["ado_configs"]["ONSD"]["jira_create_field_defaults"]["Feature"]["Change"],
+                         {"customfield_42": {"id": "1"}})
+        self.assertNotIn("207787", saved["ado_configs"]["ONSD"]["jira_issue_type_mappings"])
+        self.assertEqual(saved["unrelated"], self.configuration["unrelated"])
+        projects.assert_called_once_with("https://example.invalid/org", "test-token")
+        types.assert_called_once_with("https://example.invalid/org", "IRP Modernization", "test-token")
+        create.assert_not_called()
+
+    def test_settings_wizard_navigation_and_cancel_leave_config_unchanged(self):
+        self.stack.enter_context(patch.object(ado_client, "list_ado_projects", return_value=["IRP Modernization"]))
+        self.stack.enter_context(patch.object(ado_client, "list_ado_work_item_types", return_value=["Feature"]))
+        self.stack.enter_context(patch.dict(os.environ, {"AZDO_ONSD_PAT": "test-token", "JIRA_API_TOKEN": "test-token"}))
+        original = self.path.read_bytes()
+        for inputs in (["ONSD", "1", "q"], ["ONSD", "1", "1", "q"],
+                       ["ONSD", "1", "b", "1", "1", "b", "0"]):
+            with self.subTest(inputs=inputs), patch("builtins.input", side_effect=inputs):
+                with redirect_stdout(io.StringIO()), self.assertRaises(config.WorkflowCancelled):
+                    sync_service.configure_jira_mapping()
+            self.assertEqual(self.path.read_bytes(), original)
+
+    def test_settings_wizard_discovery_failure_does_not_save_or_create(self):
+        self.stack.enter_context(patch.object(ado_client, "list_ado_projects", return_value=["IRP Modernization"]))
+        self.stack.enter_context(patch.object(ado_client, "list_ado_work_item_types", side_effect=RuntimeError("metadata unavailable")))
+        self.stack.enter_context(patch.dict(os.environ, {"AZDO_ONSD_PAT": "test-token", "JIRA_API_TOKEN": "test-token"}))
+        create = self.stack.enter_context(patch.object(jira_client, "create_jira_issue"))
+        original = self.path.read_bytes()
+        with patch("builtins.input", side_effect=["ONSD", "1"]), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "metadata unavailable"):
+                sync_service.configure_jira_mapping()
+        self.assertEqual(self.path.read_bytes(), original)
+        create.assert_not_called()
+
+    def test_interactive_mapping_validates_and_saves_only_after_approval(self):
+        with patch("builtins.input", side_effect=["1", "99", "1", "yes"]):
+            with redirect_stdout(io.StringIO()) as output:
+                selected = sync_service._resolve_jira_issue_type("ONSD", "Feature", "token")
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(selected["name"], "Change")
+        self.assertIn("1. Change", output.getvalue())
+        self.assertIn("Choose one of the listed options", output.getvalue())
+        self.assertIn("Celtic Type (customfield_42): Upgrade", output.getvalue())
+        self.assertEqual(saved["ado_configs"]["ONSD"]["jira_issue_type_mappings"]["Feature"], "Change")
+        self.assertEqual(saved["ado_configs"]["ONSD"]["jira_create_field_defaults"]["Feature"]["Change"],
+                         {"customfield_42": {"id": "1"}})
+        self.assertEqual(saved["unrelated"], self.configuration["unrelated"])
+        self.assertEqual(saved["ado_configs"]["OTHER"], self.configuration["ado_configs"]["OTHER"])
+
+    def test_mapping_cancellation_or_declined_save_preserves_configuration(self):
+        original = self.path.read_bytes()
+        for inputs in (["1", "q"], ["1", "1", "no"]):
+            with self.subTest(inputs=inputs), patch("builtins.input", side_effect=inputs):
+                with redirect_stdout(io.StringIO()), self.assertRaises(config.WorkflowCancelled):
+                    sync_service._resolve_jira_issue_type("ONSD", "Feature", "token")
+            self.assertEqual(self.path.read_bytes(), original)
+
+    def test_mapping_back_returns_to_issue_type_before_saving(self):
+        with patch("builtins.input", side_effect=["1", "b", "1", "2", "yes"]):
+            with redirect_stdout(io.StringIO()):
+                sync_service._resolve_jira_issue_type("ONSD", "Feature", "token")
+        saved = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["ado_configs"]["ONSD"]["jira_create_field_defaults"]["Feature"]["Change"],
+                         {"customfield_42": {"id": "2"}})
+
+    def test_unattended_validates_defaults_before_creating(self):
+        config.save_jira_issue_type_mapping("ONSD", "Feature", "Change", {"customfield_42": {"id": "1"}})
+        create = self.create_context()
+        with patch("builtins.input", side_effect=AssertionError("unexpected prompt")), redirect_stdout(io.StringIO()):
+            result = sync_service._create_or_reuse_jira_issue(
+                "ONSD", "207787", "token", approved=True, unattended=True,
+            )
+        self.assertEqual(result, ("ONSD-1", False))
+        self.assertEqual(create.call_args.kwargs["additional_fields"], {"customfield_42": {"id": "1"}})
+        audit = json.loads(self.ledger.export_run(sync_service.RUNTIME.run_id).read_text(encoding="utf-8"))
+        self.assertTrue(any(x["event_type"] == "jira_create_validation" and x["decision"] == "validated"
+                            and x["details"]["approved_fields"] == ["customfield_42"] for x in audit["decisions"]))
+
+    def test_unknown_mapping_missing_and_invalid_defaults_block_unattended_creation(self):
+        create = self.create_context()
+        cases = [
+            ({}, {}, "jira_issue_type_mappings"),
+            ({"Feature": "Change"}, {}, "has no approved default"),
+            ({"Feature": "Change"}, {"Feature": {"Change": {"customfield_42": {"value": "Missing"}}}},
+             "Invalid configured value"),
+        ]
+        for mappings, defaults, reason in cases:
+            with self.subTest(reason=reason):
+                sync_service.RUNTIME.config.ado_configs["ONSD"]["jira_issue_type_mappings"] = mappings
+                sync_service.RUNTIME.config.ado_configs["ONSD"]["jira_create_field_defaults"] = defaults
+                with patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
+                    with self.assertRaisesRegex(sync_service.JiraCreateReview, reason):
+                        sync_service._create_or_reuse_jira_issue("ONSD", "207787", "token", approved=True, unattended=True)
+                create.assert_not_called()
+        audit = json.loads(self.ledger.export_run(sync_service.RUNTIME.run_id).read_text(encoding="utf-8"))
+        review = [x for x in audit["decisions"] if x["event_type"] == "jira_create_validation"]
+        self.assertEqual(len(review), 3)
+        self.assertTrue(all(x["decision"] == "review_required" for x in review))
+        self.assertEqual(review[0]["details"]["available_issue_types"], ["Change", "Task"])
+        self.assertIn("Upgrade", review[-1]["details"]["fields"][0]["choices"])
+
+    def test_metadata_failure_and_preview_never_create(self):
+        config.save_jira_issue_type_mapping("ONSD", "Feature", "Change", {"customfield_42": {"id": "1"}})
+        create = self.create_context()
+        with patch.object(jira_client, "get_jira_issue_create_field_metadata", side_effect=requests.ConnectionError("failure")):
+            with self.assertRaisesRegex(sync_service.JiraCreateReview, "metadata retrieval failed"):
+                sync_service._create_or_reuse_jira_issue("ONSD", "207787", "token", approved=True, unattended=True)
+        with redirect_stdout(io.StringIO()):
+            result = sync_service._create_or_reuse_jira_issue(
+                "ONSD", "207787", "token", preview_only=True, unattended=True,
+            )
+        self.assertEqual(result, ("CREATION_PREVIEW", False))
+        create.assert_not_called()
+        self.assertIsNone(self.ledger.get_created_issue("https://example.invalid/org", "207787", "ONSD"))
+
+    def test_defaults_are_scoped_by_project_ado_and_jira_type(self):
+        config.save_jira_issue_type_mapping("ONSD", "Feature", "Change", {"customfield_42": {"id": "1"}})
+        self.assertEqual(sync_service._jira_mapping_defaults("ONSD", "feature", "CHANGE"),
+                         {"customfield_42": {"id": "1"}})
+        self.assertEqual(sync_service._jira_mapping_defaults("OTHER", "Feature", "Change"), {})
+        self.assertEqual(sync_service._jira_mapping_defaults("ONSD", "Bug", "Change"), {})
+        self.assertEqual(sync_service._jira_mapping_defaults("ONSD", "Feature", "Task"), {})
+
+    def test_metadata_rejects_missing_unavailable_or_unsafe_fields(self):
+        for metadata, defaults in [
+            ([], {}), (self.metadata, {}), (self.metadata, {"summary": "override"}),
+            (self.metadata, {"customfield_42": {"id": "missing"}}),
+            (self.metadata, {"customfield_42": {"id": ""}}),
+            (self.metadata, {"customfield_42": {"id": None}}),
+            (self.metadata, {"customfield_42": {"id": "1"}, "customfield_unknown": "x"}),
+            ([{"fieldId": "field", "required": True, "schema": {"type": "user"}}], {"field": "user"}),
+        ]:
+            with self.subTest(defaults=defaults), self.assertRaises(RuntimeError):
+                sync_service._validate_jira_create_fields(metadata, defaults)
+
+    def test_disabled_option_and_ambiguous_issue_types_block_creation(self):
+        self.metadata[-1]["allowedValues"][0]["disabled"] = True
+        with self.assertRaisesRegex(RuntimeError, "Invalid configured value"):
+            sync_service._validate_jira_create_fields(self.metadata, {"customfield_42": {"id": "1"}})
+        with patch.object(jira_client, "get_jira_project_issue_types", return_value=[
+            {"id": "1", "name": "Change"}, {"id": "2", "name": "change"},
+        ]):
+            with self.assertRaisesRegex(RuntimeError, "Ambiguous"):
+                sync_service._resolve_jira_issue_type("ONSD", "Feature", "token", unattended=True)
+
+
+class JiraCreateMetadataTests(unittest.TestCase):
+    def test_create_metadata_paginates_and_rejects_incomplete_empty_page(self):
+        session = Mock()
+        first = Mock()
+        first.json.return_value = {"values": [{"fieldId": "a"}], "isLast": False, "total": 1}
+        second = Mock()
+        second.json.return_value = {"values": [{"fieldId": "b"}], "isLast": True}
+        session.get.side_effect = [first, second]
+        fake_config = Mock(jira_base_url="https://jira.example.invalid", jira_email="test@example.invalid")
+        with patch.object(jira_client.RUNTIME, "config", fake_config), patch.object(jira_client.RUNTIME, "session", session):
+            fields = jira_client.get_jira_issue_create_field_metadata("ONSD", "10", "token")
+            self.assertEqual([field["fieldId"] for field in fields], ["a", "b"])
+            self.assertEqual(session.get.call_args_list[1].kwargs["params"]["startAt"], 1)
+
+            empty = Mock()
+            empty.json.return_value = {"values": [], "isLast": False}
+            session.get.side_effect = [empty]
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                jira_client.get_jira_issue_create_field_metadata("ONSD", "10", "token")
+            session.get.side_effect = [first, first]
+            with self.assertRaisesRegex(RuntimeError, "repeated"):
+                jira_client.get_jira_issue_create_field_metadata("ONSD", "10", "token")
 
 
 class GroupedReconciliationTests(unittest.TestCase):

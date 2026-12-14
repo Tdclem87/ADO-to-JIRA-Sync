@@ -202,8 +202,10 @@ def get_jira_issue_create_field_metadata(
 ):
     config = RUNTIME.config
     fields = []
+    seen_ids = set()
     start_at = 0
     while True:
+        has_more = None
         response = RUNTIME.session.get(
             f"{config.jira_base_url}/rest/api/3/issue/createmeta/"
             f"{quote(project_key, safe='')}/issuetypes/{quote(str(issue_type_id), safe='')}",
@@ -221,12 +223,16 @@ def get_jira_issue_create_field_metadata(
         elif isinstance(payload, dict) and isinstance(payload.get("values"), list):
             page_fields = payload["values"]
             is_last = payload.get("isLast") is True
+            has_more = payload.get("isLast") is False
             total = payload.get("total")
         elif isinstance(payload, dict) and isinstance(payload.get("fields"), list):
             page_fields = payload["fields"]
             is_last = payload.get("isLast") is True
+            has_more = payload.get("isLast") is False
             total = payload.get("total")
         elif isinstance(payload, dict) and isinstance(payload.get("fields"), dict):
+            if not all(isinstance(field_details, dict) for field_details in payload["fields"].values()):
+                raise RuntimeError(f"Jira returned invalid create-field metadata for {project_key}.")
             return [
                 {"fieldId": field_id, **field_details}
                 for field_id, field_details in payload["fields"].items()
@@ -236,13 +242,20 @@ def get_jira_issue_create_field_metadata(
                 f"Jira returned invalid create-field metadata for {project_key}."
             )
 
+        if not page_fields and (has_more or (not is_last and total is not None and start_at < int(total))):
+            raise RuntimeError(f"Jira returned incomplete create-field metadata for {project_key}.")
+        for field in page_fields:
+            field_id = (field.get("fieldId") or field.get("id") or field.get("key")) if isinstance(field, dict) else None
+            if not isinstance(field_id, str) or not field_id or field_id in seen_ids:
+                raise RuntimeError(f"Jira returned invalid or repeated create-field metadata for {project_key}.")
+            seen_ids.add(field_id)
         fields.extend(page_fields)
         start_at += len(page_fields)
         if (
             not page_fields
             or is_last
-            or (total is not None and start_at >= int(total))
-            or total is None
+            or (not has_more and total is not None and start_at >= int(total))
+            or (total is None and not has_more and len(page_fields) < 100)
         ):
             return fields
 

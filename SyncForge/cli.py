@@ -1,6 +1,8 @@
 import argparse
 import logging
+import os
 import sys
+from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timezone
 
 from config import (
@@ -66,20 +68,17 @@ def _run_unattended(args):
     load_configuration()
     if args.verbose:
         RUNTIME.logger.setLevel(logging.DEBUG)
-    elif args.quiet:
-        RUNTIME.logger.setLevel(logging.WARNING)
 
     unattended_config = RUNTIME.config.unattended
-    configured_writes = bool(
-        unattended_config.get("allow_jira_writes", False)
-    )
+    configured_writes = unattended_config.get("allow_jira_writes", False) is True
     preview_only = args.preview_only or not args.automated
     allow_writes = (
         args.automated
+        and not preview_only
         and args.allow_jira_writes
         and configured_writes
     )
-    if args.automated and args.allow_jira_writes and not configured_writes:
+    if args.automated and not preview_only and args.allow_jira_writes and not configured_writes:
         raise RuntimeError(
             "Unattended Jira writes require "
             "'unattended.allow_jira_writes: true' in config.json."
@@ -87,10 +86,16 @@ def _run_unattended(args):
     if not preview_only and not allow_writes:
         preview_only = True
 
-    result = run_unattended_monitor(
-        preview_only=preview_only,
-        allow_jira_writes=allow_writes,
-    )
+    with ExitStack() as stack:
+        if args.quiet:
+            quiet_output = stack.enter_context(open(os.devnull, "w", encoding="utf-8"))
+            stack.enter_context(redirect_stdout(quiet_output))
+        result = run_unattended_monitor(
+            preview_only=preview_only,
+            allow_jira_writes=allow_writes,
+        )
+    allow_writes = result.get("jira_writes_enabled", allow_writes)
+    preview_only = not allow_writes
     if result.get("failed", 0):
         raise RuntimeError(
             f"Unattended processing failed for {result['failed']} work item(s); "
@@ -129,7 +134,7 @@ def main(argv=None):
     if RUNTIME.session is None:
         RUNTIME.session = create_http_session()
     RUNTIME.ledger = SyncLedger(LEDGER_PATH, AUDIT_DIR)
-    configure_logging()
+    configure_logging(console_level=logging.WARNING if args.quiet else logging.NOTSET)
     started_at = datetime.now(timezone.utc).isoformat()
     update_run_state(
         "running",
@@ -150,6 +155,18 @@ def main(argv=None):
                 stale_seconds=stale_seconds,
             )
             if lock.acquire() is None:
+                update_run_state(
+                    "blocked",
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                    reason="Another unattended run is active.",
+                )
+                RUNTIME.ledger.record_decision(
+                    run_id=RUNTIME.run_id,
+                    jira_issue_key="UNATTENDED",
+                    event_type="run",
+                    decision="blocked",
+                    details={"reason": "Another unattended run is active."},
+                )
                 print(
                     "Another SyncForge unattended run is active.",
                     file=sys.stderr,

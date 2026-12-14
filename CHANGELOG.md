@@ -6,10 +6,15 @@ Notable user-visible changes are recorded here for each release.
 
 ### Added
 
+- Jira metadata-driven issue-type and required-field configuration with explicitly approved, scoped field defaults and unattended create validation.
+- Controlled unattended writes require an explicit organization/project/work-item allowlist, a per-run item limit, and fresh eligibility checks.
 - Queue candidate classification, conservative synchronization watermarks, and discovery audit counts for the 1.5.0 milestone.
 
 ### Changed
 
+- The Jira mapping wizard discovers ADO projects and work-item types and requires a listed type instead of accepting a work-item ID as free text.
+- Assignment discovery recognizes two-word names in reversed ADO display-name format while retaining existing wildcard behavior.
+- Unattended write approval requires a JSON boolean; preview reports writes disabled, and quiet unattended runs suppress routine console output.
 - Rebranded the application from "ADO-to-JIRA-Sync" to "SyncForge". The app name, launcher header, logger, lock file, sync reference markers, scripts, and documentation now use the SyncForge brand. Product names (Azure DevOps, Jira) and existing configuration/ledger data are unchanged.
 - Tracked work items remain monitored regardless of state, assignment, tags, or the legacy `include_synchronized` setting. The `i3v` tag matches exactly unless a wildcard is configured.
 - Synchronization reconciles standalone and grouped event history before posting, including legacy markers and interrupted groups. Case-only Jira issue-key differences no longer create mapping conflicts.
@@ -21,6 +26,7 @@ Notable user-visible changes are recorded here for each release.
 
 ### Known issues
 
+- Queue preview does not validate Jira create-field metadata; missing or invalid defaults are flagged at unattended creation preflight. Unsupported required-field schemas need manual review.
 - Unknown historical group membership and conflicting mappings require manual review. Do not run concurrent writers against the same Jira issue.
 
 ## [1.4.0] - 2026-12-12

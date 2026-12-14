@@ -140,6 +140,8 @@ class NavigationTests(unittest.TestCase):
             stack.enter_context(patch.object(sync_service.jira_client, "find_jira_issues_by_label", return_value=[]))
             stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=({}, None, item)))
             stack.enter_context(patch.object(sync_service, "_resolve_jira_issue_type", return_value={"id": "1", "name": "Task"}))
+            stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_create_field_metadata",
+                                             return_value=[{"fieldId": "summary", "required": True}]))
             create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue"))
             stack.enter_context(patch("builtins.input", return_value="q"))
             with redirect_stdout(io.StringIO()):
@@ -201,8 +203,8 @@ class NavigationTests(unittest.TestCase):
         }}
         error = requests.HTTPError("required", response=response)
         metadata = [
-            {"fieldId": "customfield_1", "name": "First"},
-            {"fieldId": "customfield_2", "name": "Second"},
+            {"fieldId": "customfield_1", "name": "First", "required": True, "schema": {"type": "string"}},
+            {"fieldId": "customfield_2", "name": "Second", "required": True, "schema": {"type": "string"}},
         ]
         with patch.object(sync_service.jira_client, "create_jira_issue",
                           side_effect=[error, "MBSD-123"]) as create:

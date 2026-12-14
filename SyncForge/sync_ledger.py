@@ -950,6 +950,46 @@ class SyncLedger:
             ),
             None,
         )
+        controlled_write = next(
+            (
+                decision["details"]
+                for decision in reversed(decisions)
+                if decision["event_type"] == "controlled_write"
+            ),
+            None,
+        )
+        if controlled_write is not None:
+            created_claims = self.connection.execute(
+                """
+                SELECT jira_issue_key FROM jira_creation_claims
+                WHERE run_id = ? AND status IN ('created', 'created_ledger_pending')
+                  AND jira_issue_key IS NOT NULL
+                """,
+                (run_id,),
+            ).fetchall()
+            created = controlled_write["issues_created"]
+            for claim in created_claims:
+                if claim["jira_issue_key"] not in created:
+                    created.append(claim["jira_issue_key"])
+            controlled_write["grouped_comment_results"] = [
+                dict(row) for row in self.connection.execute(
+                    """
+                    SELECT jira_issue_key, work_item_id, marker, status, target_id
+                    FROM grouped_comments WHERE run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchall()
+            ]
+            final_run = next(
+                (decision for decision in reversed(decisions)
+                 if decision["event_type"] == "run" and decision["jira_issue_key"] in
+                 {"UNATTENDED", "FAILED", "INTERRUPTED"}),
+                None,
+            )
+            if final_run is not None:
+                controlled_write["final_status"] = final_run["decision"]
+            else:
+                controlled_write["final_status"] = controlled_write["status"]
 
         export_path = self.audit_dir / f"sync-{run_id}.json"
         temporary_path = export_path.with_suffix(".tmp")
@@ -961,6 +1001,7 @@ class SyncLedger:
                     "decisions": decisions,
                     "attachment_url_mapping": attachment_url_mapping,
                     "queue_discovery": queue_discovery,
+                    "controlled_write": controlled_write,
                 },
                 ensure_ascii=False,
                 indent=2,

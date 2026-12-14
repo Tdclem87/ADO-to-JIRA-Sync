@@ -96,6 +96,28 @@ def wildcard_match(value, pattern):
     return re.fullmatch(regex, value) is not None
 
 
+def _assignment_name_parts(pattern):
+    parts = str(pattern).strip().split()
+    if len(parts) == 2 and all(part.isalpha() for part in parts):
+        return parts
+    return None
+
+
+def assignment_matches(value, pattern):
+    if any(wildcard_match(item, pattern) for item in QueueMonitor._assigned_identity_values(value)):
+        return True
+    parts = _assignment_name_parts(pattern)
+    if parts is None:
+        return False
+    display = value.get("displayName", "") if isinstance(value, dict) else value
+    match = re.fullmatch(r"\s*([^\W\d_]+),\s*([^\W\d_]+)(?:\s+\([^()]*\))?\s*", str(display or ""))
+    return bool(
+        match
+        and match.group(1).casefold() == parts[1].casefold()
+        and match.group(2).casefold() == parts[0].casefold()
+    )
+
+
 def _escape_wiql(value):
     """Escape a value for use in a WIQL query by doubling single quotes."""
     return str(value).replace("'", "''")
@@ -391,7 +413,7 @@ class QueueMonitor:
             )
         return normalized
 
-    def discover(self, ado_configs, queue_config=None):
+    def discover(self, ado_configs, queue_config=None, advance_checkpoints=True):
         queue_config = queue_config if isinstance(queue_config, dict) else {}
         if not queue_config.get("enabled", True):
             return {"candidates": [], "errors": [], "checkpoints_advanced": [],
@@ -515,10 +537,19 @@ class QueueMonitor:
                                     default="",
                                 )
                                 if literal:
-                                    user_predicates.append(
+                                    predicate = (
                                         "[System.AssignedTo] CONTAINS "
                                         f"'{_escape_wiql(literal)}'"
                                     )
+                                    parts = _assignment_name_parts(user)
+                                    if parts:
+                                        name_terms = " AND ".join(
+                                            "[System.AssignedTo] CONTAINS "
+                                            f"'{_escape_wiql(part)}'"
+                                            for part in parts
+                                        )
+                                        predicate = f"({predicate} OR ({name_terms}))"
+                                    user_predicates.append(predicate)
                             if not user_predicates:
                                 ids = []
                             else:
@@ -613,12 +644,8 @@ class QueueMonitor:
                                 )
                             fields = item["fields"]
                             evaluated.add(_identity(organization_url, project, work_item_id))
-                            assigned_values = self._assigned_identity_values(
-                                fields.get("System.AssignedTo")
-                            )
                             assignment_match = any(
-                                wildcard_match(assigned_value, pattern)
-                                for assigned_value in assigned_values
+                                assignment_matches(fields.get("System.AssignedTo"), pattern)
                                 for pattern in rule["assigned_users"]
                             )
                             tag_values = self._tags(fields.get("System.Tags"))
@@ -802,7 +829,7 @@ class QueueMonitor:
             for key, value in checkpoint_updates.items()
             if scope_success.get(key, False)
         }
-        if checkpoint_updates:
+        if checkpoint_updates and advance_checkpoints:
             self.checkpoint_store.save_scopes(checkpoint_updates)
 
         summary = classification_summary(list(candidates.values()), errors, len(evaluated))
@@ -816,6 +843,6 @@ class QueueMonitor:
                 ),
             ),
             "errors": errors,
-            "checkpoints_advanced": sorted(checkpoint_updates),
+            "checkpoints_advanced": sorted(checkpoint_updates) if advance_checkpoints else [],
             "summary": summary,
         }

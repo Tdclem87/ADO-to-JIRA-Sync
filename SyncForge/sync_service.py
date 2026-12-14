@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from urllib.parse import unquote, urlsplit
 
 import requests
 from azure.devops.connection import Connection
@@ -24,10 +25,12 @@ from config import (
     get_prompt_input,
     get_sync_target,
     get_required_environment_variable,
+    load_configuration,
     print_error,
     save_jira_issue_type_mapping,
     parse_bulk_work_item_ids,
     update_run_state,
+    validate_controlled_write,
 )
 from models import RUNTIME
 from network import call_with_retry
@@ -600,6 +603,116 @@ def _serialize_jira_field_value(field_metadata, selected_value):
     return serialized
 
 
+_GENERATED_JIRA_FIELDS = {"project", "issuetype", "summary", "description", "labels"}
+
+
+class JiraCreateReview(RuntimeError):
+    """Jira creation cannot proceed without manual configuration review."""
+
+    def __init__(self, message, details=None):
+        super().__init__(message)
+        self.details = details or {}
+
+
+def _casefold_value(mapping, key, default=None):
+    if not isinstance(mapping, dict):
+        raise RuntimeError("Jira field-default configuration must be an object.")
+    matches = [value for name, value in mapping.items() if isinstance(name, str) and name.casefold() == key.casefold()]
+    if len(matches) > 1:
+        raise RuntimeError(f"Ambiguous Jira field-default configuration for {key}.")
+    return matches[0] if matches else default
+
+
+def _jira_mapping_defaults(prefix, ado_type, jira_type):
+    config = RUNTIME.config.ado_configs[prefix].get("jira_create_field_defaults", {})
+    by_type = _casefold_value(config, ado_type, {})
+    defaults = _casefold_value(by_type, jira_type, {})
+    if not isinstance(defaults, dict):
+        raise RuntimeError("Jira field defaults must be an object.")
+    return defaults
+
+
+def _validate_jira_create_fields(metadata, defaults):
+    if not isinstance(metadata, list) or not metadata:
+        raise RuntimeError("Jira create-field metadata is empty or invalid; manual review is required.")
+    fields = {}
+    for field in metadata:
+        if not isinstance(field, dict) or not isinstance(field.get("required"), bool):
+            raise RuntimeError("Jira create-field metadata is incomplete; manual review is required.")
+        field_id = field.get("fieldId") or field.get("id") or field.get("key")
+        if not isinstance(field_id, str) or not field_id or field_id in fields:
+            raise RuntimeError("Jira create-field identifiers are missing or ambiguous; manual review is required.")
+        fields[field_id] = field
+    for field_id in defaults:
+        if field_id in _GENERATED_JIRA_FIELDS or field_id not in fields:
+            raise RuntimeError(f"Configured Jira field {field_id} is unavailable or managed by SyncForge.")
+    validated = {}
+    for field_id, field in fields.items():
+        if field_id in _GENERATED_JIRA_FIELDS:
+            continue
+        if field_id not in defaults:
+            if field["required"] and field.get("hasDefaultValue") is not True:
+                raise RuntimeError(f"Required Jira field {field.get('name', field_id)} ({field_id}) has no approved default.")
+            continue
+        value = defaults[field_id]
+        schema = field.get("schema")
+        if not isinstance(schema, dict):
+            raise RuntimeError(f"Jira field {field_id} has no supported schema.")
+        field_type = schema.get("type")
+        options = field.get("allowedValues")
+        if field_type == "option" or (field_type == "array" and schema.get("items") == "option"):
+            if not isinstance(options, list) or not options:
+                raise RuntimeError(f"Jira field {field_id} has no available options to validate.")
+            values = value if field_type == "array" and isinstance(value, list) else [value]
+            if not values:
+                raise RuntimeError(f"Jira field {field_id} requires at least one approved option.")
+            checked = []
+            for entry in values:
+                if not isinstance(entry, dict) or set(entry) not in ({"id"}, {"value"}):
+                    raise RuntimeError(f"Invalid configured value for Jira field {field_id}.")
+                key = next(iter(entry))
+                if not isinstance(entry[key], (str, int)) or isinstance(entry[key], bool) or not str(entry[key]).strip():
+                    raise RuntimeError(f"Invalid configured value for Jira field {field_id}.")
+                matching = [option for option in options if isinstance(option, dict)
+                            and option.get(key) is not None
+                            and str(option[key]).casefold() == str(entry[key]).casefold()]
+                if len(matching) != 1 or matching[0].get("disabled") is True:
+                    raise RuntimeError(f"Invalid configured value for Jira field {field_id}; review the available choices.")
+                checked.append(_serialize_jira_field_value({**field, "schema": {"type": "option"}}, matching[0]))
+            validated[field_id] = checked if field_type == "array" else checked[0]
+        elif field_type == "string" and isinstance(value, str) and value.strip():
+            validated[field_id] = value
+        elif field_type in {"number", "integer"} and isinstance(value, (int, float)) and not isinstance(value, bool):
+            if field_type == "integer" and not isinstance(value, int):
+                raise RuntimeError(f"Invalid configured value for Jira field {field_id}.")
+            validated[field_id] = value
+        else:
+            raise RuntimeError(f"Unsupported or invalid configured value for Jira field {field_id}.")
+    return validated
+
+
+def _metadata_review_details(metadata, defaults=None):
+    if not isinstance(metadata, list):
+        return []
+    details = []
+    for field in metadata:
+        if not isinstance(field, dict):
+            continue
+        field_id = field.get("fieldId") or field.get("id") or field.get("key")
+        if field.get("required") is not True and field_id not in (defaults or {}):
+            continue
+        if field_id in _GENERATED_JIRA_FIELDS:
+            continue
+        schema = field.get("schema") if isinstance(field.get("schema"), dict) else {}
+        entry = {"field_id": field_id, "name": field.get("name"), "type": schema.get("type")}
+        if schema.get("type") == "option" or (schema.get("type") == "array" and schema.get("items") == "option"):
+            options = field.get("allowedValues")
+            if isinstance(options, list):
+                entry["choices"] = [_jira_field_option_label(option) for option in options]
+        details.append(entry)
+    return details
+
+
 def _prompt_for_required_jira_field(field_metadata, error_message):
     field_name = field_metadata.get("name") or field_metadata.get("fieldId")
     field_id = field_metadata.get("fieldId") or field_metadata.get("id")
@@ -613,6 +726,9 @@ def _prompt_for_required_jira_field(field_metadata, error_message):
     )
     options = field_metadata.get("allowedValues")
     if isinstance(options, list) and options:
+        options = [option for option in options if isinstance(option, dict) and option.get("disabled") is not True]
+        if not options:
+            raise RuntimeError(f"Jira field {field_name} has no enabled options.")
         print_error(f"Available options for {field_name}:")
         for index, option in enumerate(options, start=1):
             print_error(f"  {index}. {_jira_field_option_label(option)}")
@@ -660,8 +776,9 @@ def _create_jira_issue_with_required_fields(
     label,
     jira_api_token,
     unattended=False,
+    approved_defaults=None,
 ):
-    additional_fields = {}
+    additional_fields = dict(approved_defaults or {})
     while True:
         try:
             return jira_client.create_jira_issue(
@@ -727,6 +844,7 @@ def _create_jira_issue_with_required_fields(
                 additional_fields[resolved_field_id] = field_value
                 resolved_fields[field_id] = resolved_field_id
                 index += 1
+            additional_fields = _validate_jira_create_fields(metadata, additional_fields)
 
 
 def _get_ado_work_item(prefix, work_item_id):
@@ -751,30 +869,39 @@ def _get_ado_work_item(prefix, work_item_id):
         raise RuntimeError(_format_ado_retrieval_error(work_item, error)) from error
 
 
-def _resolve_jira_issue_type(prefix, ado_work_item_type, jira_api_token, unattended=False):
-    prefix_config = RUNTIME.config.ado_configs[prefix]
+def _available_jira_issue_types(prefix, jira_api_token):
     issue_types = jira_client.get_jira_project_issue_types(prefix, jira_api_token)
-    available_types = {
-        issue_type["name"].casefold(): issue_type
-        for issue_type in issue_types
-        if issue_type.get("name") and issue_type.get("id") and not issue_type.get("subtask")
-    }
+    available_types = {}
+    for issue_type in issue_types:
+        if not isinstance(issue_type, dict):
+            raise RuntimeError(f"Invalid Jira issue-type metadata for {prefix}.")
+        name = issue_type.get("name")
+        if not name or not issue_type.get("id") or issue_type.get("subtask"):
+            continue
+        if not isinstance(name, str) or name.casefold() in available_types:
+            raise RuntimeError(f"Ambiguous Jira issue-type metadata for {prefix}.")
+        available_types[name.casefold()] = issue_type
     if not available_types:
         raise RuntimeError(f"No standard Jira issue types are available in {prefix}.")
+    return available_types
+
+
+def _resolve_jira_issue_type(prefix, ado_work_item_type, jira_api_token, unattended=False):
+    prefix_config = RUNTIME.config.ado_configs[prefix]
+    available_types = _available_jira_issue_types(prefix, jira_api_token)
 
     mappings = prefix_config.get("jira_issue_type_mappings", {})
     if not isinstance(mappings, dict):
         raise RuntimeError(
             f"jira_issue_type_mappings for {prefix} must be an object."
         )
-    mapped_type = next(
-        (
-            value
-            for key, value in mappings.items()
-            if str(key).casefold() == ado_work_item_type.casefold()
-        ),
-        None,
-    )
+    matching_mappings = [
+        value for key, value in mappings.items()
+        if str(key).casefold() == ado_work_item_type.casefold()
+    ]
+    if len(matching_mappings) > 1:
+        raise RuntimeError(f"Ambiguous Jira issue-type mappings for ADO type '{ado_work_item_type}' in {prefix}.")
+    mapped_type = matching_mappings[0] if matching_mappings else None
     if mapped_type:
         selected = available_types.get(str(mapped_type).casefold())
         if selected:
@@ -785,31 +912,134 @@ def _resolve_jira_issue_type(prefix, ado_work_item_type, jira_api_token, unatten
         )
 
     if unattended:
-        raise RuntimeError(
+        raise JiraCreateReview(
             f"No valid Jira issue-type mapping for ADO type '{ado_work_item_type}' "
-            f"in {prefix}; configure jira_issue_type_mappings before running unattended."
+            f"in {prefix}; configure jira_issue_type_mappings before running unattended.",
+            {"available_issue_types": sorted(item["name"] for item in available_types.values())},
         )
 
-    names = sorted(issue_type["name"] for issue_type in available_types.values())
-    print(
-        f"ADO work item type '{ado_work_item_type}' has no valid Jira mapping "
-        f"for {prefix}."
-    )
-    print("Available Jira issue types: " + ", ".join(names))
+    return _configure_jira_mapping(prefix, ado_work_item_type, jira_api_token, available_types)
+
+
+def _configure_jira_mapping(prefix, ado_work_item_type, jira_api_token, available_types=None):
+    if available_types is None:
+        available_types = _available_jira_issue_types(prefix, jira_api_token)
+    if not available_types:
+        raise RuntimeError(f"No standard Jira issue types are available in {prefix}.")
+    names = sorted((item["name"] for item in available_types.values()), key=str.casefold)
+    print(f"Configure Jira mapping for ADO type '{ado_work_item_type}' in {prefix}.")
     while True:
-        selected_name = get_prompt_input(
-            f"Map '{ado_work_item_type}' to which Jira issue type? "
+        for index, name in enumerate(names, 1):
+            print(f"{index}. {name}")
+        choice = get_prompt_input(
+            f"Map '{ado_work_item_type}' to which Jira issue type (number or name)? "
         ).strip()
-        selected = available_types.get(selected_name.casefold())
-        if selected:
-            save_jira_issue_type_mapping(
-                prefix,
-                ado_work_item_type,
-                selected["name"],
+        name = names[int(choice) - 1] if choice.isdigit() and 1 <= int(choice) <= len(names) else choice
+        selected = available_types.get(name.casefold())
+        if not selected:
+            print_error("Enter one of the available Jira issue-type numbers or names.")
+            continue
+        metadata = jira_client.get_jira_issue_create_field_metadata(prefix, selected["id"], jira_api_token)
+        required = [
+            field for field in metadata
+            if isinstance(field, dict) and field.get("required") is True
+            and (field.get("fieldId") or field.get("id") or field.get("key")) not in _GENERATED_JIRA_FIELDS
+            and field.get("hasDefaultValue") is not True
+        ]
+        defaults = {}
+        index = 0
+        while index < len(required):
+            field = required[index]
+            try:
+                field_id, value = _prompt_for_required_jira_field(field, "A value is required.")
+            except NavigationBack:
+                if index == 0:
+                    break
+                index -= 1
+                previous = required[index]
+                defaults.pop(previous.get("fieldId") or previous.get("id") or previous.get("key"), None)
+                continue
+            if not field_id:
+                raise RuntimeError("Jira create-field metadata has no field identifier.")
+            schema = field.get("schema", {})
+            if schema.get("type") in {"number", "integer"} and isinstance(value, str):
+                try:
+                    value = int(value) if schema["type"] == "integer" else float(value)
+                except ValueError:
+                    print_error("Enter a valid number.")
+                    continue
+            defaults[field_id] = value
+            index += 1
+        if index < len(required):
+            continue
+        validated = _validate_jira_create_fields(metadata, defaults)
+        print(f"Configuration summary: {prefix} / {selected['name']} / {ado_work_item_type}")
+        for field_id, value in validated.items():
+            field = _find_jira_field_metadata(field_id, metadata)
+            options = field.get("allowedValues", []) if field else []
+            choice = next(
+                (option for option in options if isinstance(option, dict) and isinstance(value, dict)
+                 and option.get("id") is not None and str(option["id"]) == str(value.get("id"))),
+                None,
             )
-            print(f"Saved mapping: {ado_work_item_type} -> {selected['name']}.")
-            return selected
-        print_error("Enter one of the available Jira issue-type names.")
+            label = _jira_field_option_label(choice) if choice else value
+            print(f"- {field.get('name', field_id) if field else field_id} ({field_id}): {label}")
+        try:
+            confirmed = get_confirmation("Save this Jira mapping and defaults? (yes/no): ", get_prompt_input)
+        except NavigationBack:
+            continue
+        if not confirmed:
+            raise WorkflowCancelled()
+        save_jira_issue_type_mapping(prefix, ado_work_item_type, selected["name"], validated)
+        print(f"Saved mapping: {ado_work_item_type} -> {selected['name']}.")
+        return selected
+
+
+def _select_ado_mapping_option(label, options):
+    if not options:
+        raise RuntimeError(f"No Azure DevOps {label} available for selection.")
+    print(f"\nAvailable Azure DevOps {label}:")
+    for index, option in enumerate(options, 1):
+        print(f"{index}. {option}")
+    while True:
+        choice = get_prompt_input(f"Select {label} by number or name: ").strip()
+        if choice.isdigit():
+            if 1 <= int(choice) <= len(options):
+                return options[int(choice) - 1]
+        else:
+            match = next((option for option in options if option.casefold() == choice.casefold()), None)
+            if match:
+                return match
+        print_error("Choose one of the listed numbers or names.")
+
+
+def configure_jira_mapping():
+    while True:
+        prefix = get_prompt_input("Jira project / ADO organization prefix: ").strip()
+        configured = next((name for name in RUNTIME.config.ado_configs if name.casefold() == prefix.casefold()), None)
+        if not configured:
+            print_error("Enter a configured organization prefix.")
+            continue
+        organization_url = RUNTIME.config.ado_configs[configured]["organization_url"]
+        pat = get_required_environment_variable(f"AZDO_{configured.upper()}_PAT")
+        projects = ado_client.list_ado_projects(organization_url, pat)
+        while True:
+            try:
+                project = _select_ado_mapping_option("projects", projects)
+            except NavigationBack:
+                break
+            types = ado_client.list_ado_work_item_types(organization_url, project, pat)
+            while True:
+                try:
+                    ado_type = _select_ado_mapping_option("work-item types", types)
+                except NavigationBack:
+                    break
+                try:
+                    token = get_required_environment_variable("JIRA_API_TOKEN")
+                    _configure_jira_mapping(configured, ado_type, token)
+                    return
+                except NavigationBack:
+                    continue
 
 
 def _build_jira_issue_description(prefix, work_item_id, ado_fields):
@@ -1175,8 +1405,34 @@ def _create_or_reuse_jira_issue(
     if not isinstance(title, str) or not title.strip():
         raise RuntimeError(f"ADO work item {work_item_id} has no title.")
 
-    issue_type = _resolve_jira_issue_type(
-        prefix, ado_work_item_type.strip(), jira_api_token, unattended=unattended
+    metadata = None
+    defaults = {}
+    try:
+        issue_type = _resolve_jira_issue_type(
+            prefix, ado_work_item_type.strip(), jira_api_token, unattended=unattended
+        )
+        metadata = jira_client.get_jira_issue_create_field_metadata(prefix, issue_type["id"], jira_api_token)
+        defaults = _jira_mapping_defaults(prefix, ado_work_item_type.strip(), issue_type["name"])
+        approved_defaults = _validate_jira_create_fields(metadata, defaults)
+    except (requests.RequestException, RuntimeError, ValueError) as error:
+        message = str(error) if isinstance(error, RuntimeError) else (
+            f"Jira metadata retrieval failed ({type(error).__name__}); manual review is required."
+        )
+        review_details = {"reason": message, "ado_type": ado_work_item_type,
+                          "fields": _metadata_review_details(metadata, defaults)}
+        if isinstance(error, JiraCreateReview):
+            review_details.update(error.details)
+        _record_decision(
+            "CREATION_PENDING", "jira_create_validation", "review_required",
+            source_org=source_org, work_item_id=work_item_id, source_id=work_item_id,
+            details=review_details,
+        )
+        raise JiraCreateReview(message) from error
+    _record_decision(
+        "CREATION_PENDING", "jira_create_validation", "validated",
+        source_org=source_org, work_item_id=work_item_id, source_id=work_item_id,
+        details={"ado_type": ado_work_item_type, "jira_type": issue_type["name"],
+                 "approved_fields": sorted(approved_defaults)},
     )
     summary = f"{ado_work_item_type.strip()} {work_item_id} - {title.strip()}"
     description, description_preview = _build_jira_issue_description(
@@ -1215,15 +1471,6 @@ def _create_or_reuse_jira_issue(
             "creating",
             run_id=RUNTIME.run_id,
         )
-        RUNTIME.ledger.set_creation_claim(
-            source_org,
-            ado_project,
-            work_item_id,
-            prefix,
-            label,
-            "creating",
-            run_id=RUNTIME.run_id,
-        )
         jira_issue_key = _create_jira_issue_with_required_fields(
             project_key=prefix,
             issue_type_id=issue_type["id"],
@@ -1232,6 +1479,7 @@ def _create_or_reuse_jira_issue(
             label=label,
             jira_api_token=jira_api_token,
             unattended=unattended,
+            approved_defaults=approved_defaults,
         )
         try:
             RUNTIME.ledger.save_verified_mapping(
@@ -1286,7 +1534,6 @@ def _create_or_reuse_jira_issue(
         )
         print(f"Created Jira issue {jira_issue_key}.")
         print(f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}")
-        print(f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}")
         return jira_issue_key, False
     if not _confirm_jira_issue_creation():
         update_run_state(
@@ -1314,6 +1561,7 @@ def _create_or_reuse_jira_issue(
         description=description,
         label=label,
         jira_api_token=jira_api_token,
+        approved_defaults=approved_defaults,
     )
     try:
         RUNTIME.ledger.save_verified_mapping(
@@ -3434,15 +3682,91 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
     }
 
 
+def _controlled_organization(value, ado_configs):
+    value = value.strip().rstrip("/").casefold()
+    matches = set()
+    for prefix, config in ado_configs.items():
+        url = config["organization_url"].rstrip("/")
+        parsed = urlsplit(url)
+        aliases = {str(prefix).casefold(), url.casefold()}
+        parts = [unquote(part) for part in parsed.path.split("/") if part]
+        if parsed.hostname and parsed.hostname.casefold() == "dev.azure.com" and len(parts) == 1:
+            aliases.add(parts[0].casefold())
+        elif parsed.hostname and parsed.hostname.casefold().endswith(".visualstudio.com") and not parts:
+            aliases.add(parsed.hostname[:-len(".visualstudio.com")].casefold())
+        if value in aliases:
+            matches.add(url.casefold())
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+def _controlled_candidate_allowed(candidate, allowlist, ado_configs):
+    prefix = candidate["organization_prefix"]
+    config = ado_configs.get(prefix)
+    if not isinstance(config, dict):
+        return False
+    organization = str(candidate["organization"]).rstrip("/").casefold()
+    if organization != str(config.get("organization_url", "")).rstrip("/").casefold():
+        return False
+    for entry in allowlist:
+        if (
+            _controlled_organization(entry["organization"], ado_configs) == organization
+            and entry["project"].casefold() == str(candidate["project"]).casefold()
+            and entry["work_item_id"] == str(candidate["work_item_id"])
+        ):
+            return True
+    return False
+
+
+def _controlled_scope(candidate):
+    return {
+        "organization": candidate["organization_prefix"],
+        "project": candidate["project"],
+        "work_item_id": candidate["work_item_id"],
+    }
+
+
 def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
+    original_config = RUNTIME.config
+    unattended = original_config.unattended
+    controlled = validate_controlled_write(unattended)
+    writes_enabled = (
+        not preview_only and allow_jira_writes is True
+        and unattended.get("allow_jira_writes", False) is True
+        and controlled["enabled"] and bool(controlled["allowlist"])
+    )
+    audit = {
+        "enabled": controlled["enabled"], "jira_writes_enabled": writes_enabled,
+        "approved_scopes": controlled["allowlist"],
+        "max_work_items_per_run": controlled["max_work_items_per_run"],
+        "skipped_allowlist": [], "blocked_review": [], "skipped_limit": [], "skipped_ineligible": [],
+        "issues_created": [], "issues_updated": [], "item_results": [],
+        "comments_posted_or_reconciled": 0, "attachments_uploaded": 0,
+        "failed_operations": [], "status": "started",
+    }
+
+    def record_controlled(status):
+        audit["status"] = status
+        RUNTIME.ledger.record_decision(
+            run_id=RUNTIME.run_id, jira_issue_key="UNATTENDED",
+            event_type="controlled_write", decision=status, details=audit,
+        )
+
+    def revalidate_configuration():
+        load_configuration()
+        if RUNTIME.config != original_config:
+            raise RuntimeError("Configuration changed during the controlled run; retry after review.")
+
+    record_controlled("started")
     queue_config = RUNTIME.config.queue_monitor
     if not queue_config.get("enabled", False):
+        record_controlled("failed")
         raise RuntimeError("Queue monitoring is disabled in configuration.")
     active_rules = [
         rule for rule in queue_config.get("rules", [])
         if isinstance(rule, dict) and rule.get("enabled", True)
     ]
     if not active_rules:
+        record_controlled("failed")
         raise RuntimeError("Queue monitoring has no active rules.")
 
     monitor = QueueMonitor(
@@ -3458,44 +3782,71 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
     if result["errors"]:
         for error in result["errors"]:
             LOGGER.error("Queue discovery error: %s", error)
+        audit["failed_operations"].append({"stage": "discovery", "count": len(result["errors"])})
+        record_controlled("failed")
         raise RuntimeError(
             "Queue discovery completed with "
             f"{len(result['errors'])} error(s)."
         )
 
     candidates = result["candidates"]
+    for candidate in candidates:
+        if candidate["classification"] == "REVIEW_REQUIRED":
+            audit["blocked_review"].append(_controlled_scope(candidate))
+        elif candidate["classification"] in {"NEW_CANDIDATE", "TRACKED_UPDATE"} and not (
+            _controlled_candidate_allowed(candidate, controlled["allowlist"], RUNTIME.config.ado_configs)
+        ):
+            audit["skipped_allowlist"].append(_controlled_scope(candidate))
     print(
         f"Unattended discovery found {len(candidates)} candidate(s); "
-        f"Jira writes {'enabled' if allow_jira_writes else 'disabled'}."
+        f"Jira writes {'enabled' if writes_enabled else 'disabled'}."
     )
-    if preview_only or not allow_jira_writes:
+    if not writes_enabled:
+        if not preview_only and allow_jira_writes and (
+            not controlled["enabled"] or not controlled["allowlist"]
+        ):
+            LOGGER.warning("Controlled writes are disabled or the allowlist is empty; discovery only.")
         for candidate in candidates:
             print(
                 f"- {candidate['organization_prefix']}/{candidate['project']} "
                 f"{candidate['work_item_id']} - {candidate['title']} "
                 f"({candidate['classification']}: {', '.join(candidate['reason_details'])})"
             )
+        record_controlled("completed")
         return {
             "mode": "preview",
             "candidates": candidates,
             "processed": 0,
             "failed": 0,
             "discovery_summary": result["summary"],
+            "jira_writes_enabled": False,
+            "controlled_write": audit,
         }
 
     actionable = [
         candidate for candidate in candidates
         if candidate["classification"] in {"NEW_CANDIDATE", "TRACKED_UPDATE"}
+        and _controlled_candidate_allowed(candidate, controlled["allowlist"], RUNTIME.config.ado_configs)
     ]
     if not actionable:
+        record_controlled("completed")
         return {
             "mode": "automated", "candidates": candidates, "processed": 0,
             "failed": 0, "discovery_summary": result["summary"],
+            "jira_writes_enabled": True, "controlled_write": audit,
         }
-    get_required_environment_variable("JIRA_API_TOKEN")
+    try:
+        get_required_environment_variable("JIRA_API_TOKEN")
+    except RuntimeError:
+        audit["failed_operations"].append({"stage": "credentials"})
+        record_controlled("failed")
+        raise
     processed = 0
     failed = 0
-    for candidate in actionable:
+    for index, candidate in enumerate(actionable):
+        if index >= controlled["max_work_items_per_run"]:
+            audit["skipped_limit"].append(_controlled_scope(candidate))
+            continue
         prefix = candidate["organization_prefix"]
         work_item_id = str(candidate["work_item_id"])
         pat_name = f"AZDO_{prefix.upper()}_PAT"
@@ -3506,16 +3857,62 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
                 pat_name,
                 work_item_id,
             )
+            audit["failed_operations"].append({**_controlled_scope(candidate), "stage": "credentials"})
             continue
         print(
             f"Processing {prefix}/{candidate['project']} "
             f"{work_item_id}"
         )
         try:
+            revalidate_configuration()
+            refreshed = monitor.discover(
+                RUNTIME.config.ado_configs, queue_config, advance_checkpoints=False
+            )
+            if refreshed["errors"]:
+                raise RuntimeError("Controlled-write revalidation discovery was incomplete.")
+            matching = [
+                item for item in refreshed["candidates"]
+                if str(item["organization"]).rstrip("/").casefold()
+                == str(candidate["organization"]).rstrip("/").casefold()
+                and str(item["project"]).casefold() == str(candidate["project"]).casefold()
+                and str(item["work_item_id"]) == work_item_id
+            ]
+            if len(matching) != 1:
+                raise RuntimeError("Controlled-write candidate is no longer uniquely eligible.")
+            current = matching[0]
+            if current["classification"] in {"UNCHANGED_TRACKED", "EXCLUDED_TERMINAL"}:
+                audit["skipped_ineligible"].append({
+                    **_controlled_scope(current), "classification": current["classification"],
+                })
+                record_controlled("processing")
+                continue
+            if current["classification"] == "REVIEW_REQUIRED":
+                audit["blocked_review"].append(_controlled_scope(current))
+                LOGGER.warning("ADO item %s requires manual review; no Jira write was attempted.", work_item_id)
+                record_controlled("processing")
+                continue
+            if (
+                current["classification"] != candidate["classification"]
+                or not _controlled_candidate_allowed(current, controlled["allowlist"], RUNTIME.config.ado_configs)
+                or current["organization_prefix"] != prefix
+            ):
+                audit["blocked_review"].append(_controlled_scope(candidate))
+                raise RuntimeError("Controlled-write candidate eligibility changed; manual review is required.")
+            if candidate["classification"] == "TRACKED_UPDATE":
+                previous_key = candidate.get("jira_issue_key")
+                current_key = current.get("jira_issue_key")
+                if (
+                    not isinstance(previous_key, str) or not isinstance(current_key, str)
+                    or previous_key.casefold() != current_key.casefold()
+                    or current_key.rpartition("-")[0].casefold() != prefix.casefold()
+                ):
+                    audit["blocked_review"].append(_controlled_scope(candidate))
+                    raise RuntimeError("Jira mapping changed or does not match the authorized organization.")
+            revalidate_configuration()
             target = (
                 {
                     "mode": "sync",
-                    "jira_issue_key": candidate["jira_issue_key"],
+                    "jira_issue_key": current["jira_issue_key"],
                     "work_item_ids": [work_item_id],
                 }
                 if candidate["classification"] == "TRACKED_UPDATE"
@@ -3529,11 +3926,31 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
             )
             if not isinstance(sync_result, dict) or sync_result.get("cancelled"):
                 raise RuntimeError("The item requires manual review; no synchronization was completed.")
+            item_summary = sync_result.get("summary", {})
+            issue_key = sync_result.get("jira_issue_key")
+            comment_count = sum(
+                item_summary.get(name, 0) for name in (
+                    "posted_comments", "posted_status_comments", "posted_field_update_comments",
+                    "grouped_comments_posted",
+                )
+            )
+            if issue_key:
+                if sync_result.get("created"):
+                    audit["issues_created"].append(issue_key)
+                elif comment_count or item_summary.get("uploaded_attachments", 0) or item_summary.get("linked_attachments", 0):
+                    audit["issues_updated"].append(issue_key)
+            audit["item_results"].append({**_controlled_scope(candidate), "jira_issue_key": issue_key,
+                                          "created": bool(sync_result.get("created")), "summary": item_summary})
+            audit["comments_posted_or_reconciled"] += comment_count
+            audit["attachments_uploaded"] += item_summary.get("uploaded_attachments", 0)
             if sync_result.get("summary", {}).get("failure_count", 0):
                 raise RuntimeError("Synchronization completed with errors; review the activity log.")
             processed += 1
         except Exception as error:
             failed += 1
+            if isinstance(error, JiraCreateReview):
+                audit["blocked_review"].append(_controlled_scope(candidate))
+            audit["failed_operations"].append({**_controlled_scope(candidate), "stage": "synchronization"})
             LOGGER.exception(
                 "Unattended processing failed for ADO work item %s.",
                 work_item_id,
@@ -3542,7 +3959,7 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
                 RUNTIME.ledger.record_decision(
                     run_id=RUNTIME.run_id,
                     jira_issue_key=candidate["jira_issue_key"],
-                    source_org=RUNTIME.config.ado_configs[prefix]["organization_url"],
+                    source_org=original_config.ado_configs[prefix]["organization_url"],
                     work_item_id=work_item_id,
                     event_type="queue_watermark",
                     decision="invalidated",
@@ -3551,19 +3968,23 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
             RUNTIME.ledger.record_decision(
                 run_id=RUNTIME.run_id,
                 jira_issue_key="CREATION_PENDING",
-                source_org=RUNTIME.config.ado_configs[prefix]["organization_url"],
+                source_org=original_config.ado_configs[prefix]["organization_url"],
                 work_item_id=work_item_id,
                 event_type="unattended_item",
                 source_id=work_item_id,
                 decision="failed",
                 details={"error": str(error)},
             )
+        record_controlled("processing")
+    record_controlled("completed_with_errors" if failed else "completed")
     return {
         "mode": "automated",
         "candidates": candidates,
         "processed": processed,
         "failed": failed,
         "discovery_summary": result["summary"],
+        "jira_writes_enabled": True,
+        "controlled_write": audit,
     }
 
 
