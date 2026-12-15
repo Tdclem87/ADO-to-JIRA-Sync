@@ -889,6 +889,37 @@ class JiraMatchingTests(unittest.TestCase):
         self.assertEqual(preserved, {"jira_issue_key": "MBSD-123", "marker": "ado-mbsd-510626"})
 
 class UpdateGrouperTests(unittest.TestCase):
+    def test_comment_display_labels_are_neutral_without_changing_internal_category(self):
+        comment = {
+            "WorkItemId": 207787,
+            "CommentId": "comment-1",
+            "CommentCreatedDate": "2026-12-12T10:01:00Z",
+            "CommentCreatedBy": "Analyst A",
+            "PlainText": "Source comment",
+            "CommentText": "<p>Source comment</p>",
+        }
+        groups = update_grouper.group_updates(
+            [comment],
+            [],
+            [],
+            [],
+            "https://dev.azure.com/onsd",
+            "ONSD",
+            {"window_minutes": 15},
+        )
+        self.assertEqual(groups[0]["category"], "engineering_comments")
+
+        plain = update_grouper.render_group(groups[0], format_timestamp=str)
+        adf = update_grouper.render_group_adf(groups[0], format_timestamp=str)
+        self.assertIn("Category: ADO Comments", plain)
+        self.assertIn("ADO Comments", plain)
+        self.assertNotIn("Engineering comments", plain)
+        self.assertNotIn("Category: Engineering Comments", plain)
+        self.assertIn("Category: ADO Comments", adf["metadata"])
+        self.assertIn("ADO Comments", get_jira_comment_text(adf["content"]))
+        self.assertNotIn("Engineering comments", get_jira_comment_text(adf["content"]))
+        self.assertIn(groups[0]["marker"], plain)
+
     def test_manual_run_merges_status_priority_and_technical_field_updates(self):
         statuses = [{
             "work_item_id": 534365,
@@ -2429,7 +2460,7 @@ class PresentationTests(unittest.TestCase):
                        "https://example.invalid/?sig=secret", "https://example.invalid/%1b"):
             self.assertIsNone(safe_link_url(unsafe))
 
-    def test_engineering_comment_keeps_html_structure_and_author(self):
+    def test_ado_comment_heading_keeps_html_structure_and_author(self):
         body = {"content": ado_html_to_jira_adf_content(
             "<p>First &amp; second <strong>important</strong> text.</p>"
             "<ul><li>α &amp; β</li><li>Last</li></ul><p>Unclosed <em>note"
@@ -2437,10 +2468,10 @@ class PresentationTests(unittest.TestCase):
         doc = self.post_comment(
             "Azure DevOps comment\nCreated by: Engineer\nCreated: 2026-01-01",
             body,
-            display_title="Engineering comment",
+            display_title="ADO Comments",
         )
         self.assertEqual(doc["content"][0]["type"], "heading")
-        self.assertEqual(get_jira_comment_text(doc["content"][0]), "Engineering comment")
+        self.assertEqual(get_jira_comment_text(doc["content"][0]), "ADO Comments")
         self.assertEqual(doc["content"][1]["content"][0]["text"], "Engineer")
         self.assertEqual(doc["content"][1]["content"][0]["marks"], [{"type": "strong"}])
         self.assertIn("2026-01-01", doc["content"][1]["content"][1]["text"])
@@ -2476,7 +2507,8 @@ class PresentationTests(unittest.TestCase):
         text = get_jira_comment_text(doc)
         self.assertEqual(get_jira_comment_text(doc["content"][0]),
                          "Grouped Azure DevOps update")
-        self.assertLess(text.index("Engineering comments"), text.index("Grouping window"))
+        self.assertLess(text.index("ADO Comments"), text.index("Grouping window"))
+        self.assertNotIn("Engineering comments", text)
         self.assertLess(text.index("Updated fields"), text.index("Grouping window"))
         self.assertIn("Exact & text", text)
         self.assertIn("Status changes", text)
@@ -2514,15 +2546,26 @@ class PresentationTests(unittest.TestCase):
         output = io.StringIO()
         output.isatty = lambda: True
         url = "https://jira.example/browse/ONSD-1787"
+        ado_url = "https://dev.azure.com/onsd/_workitems/edit/207787"
         with patch.dict(os.environ, {"WT_SESSION": "test"}, clear=True), \
              patch.object(config.RUNTIME, "run_state", {"unattended_mode": False}), \
              patch.object(config.sys, "stdout", output), \
-             patch.object(config.RUNTIME, "config", Mock(jira_base_url="https://jira.example")):
-            link = config.terminal_link("ONSD-1787", url)
-            self.assertEqual(link, f"\033]8;;{url}\033\\ONSD-1787\033]8;;\033\\")
+             patch.object(config.RUNTIME, "config", Mock(
+                 jira_base_url="https://jira.example",
+                 ado_configs={"ONSD": {"organization_url": "https://dev.azure.com/onsd"}},
+             )):
+            link = config.terminal_link("View Jira Ticket: ONSD-1787", url)
+            self.assertEqual(
+                link,
+                f"\033]8;;{url}\033\\View Jira Ticket: ONSD-1787\033]8;;\033\\",
+            )
             self.assertEqual(sync_service._terminal_jira("ONSD-1787"), link)
             self.assertEqual(sync_service._terminal_jira("ONSD-1787", unattended=True),
-                             "ONSD-1787")
+                             f"View Jira Ticket: ONSD-1787 ({url})")
+            self.assertEqual(
+                sync_service._terminal_ado("ONSD", 207787, unattended=True),
+                f"View ADO Work Item: 207787 ({ado_url})",
+            )
             with self.assertLogs(sync_service.LOGGER, level="INFO") as logs:
                 sync_service.LOGGER.info("Jira issue %s", "ONSD-1787")
                 print(link)
@@ -2538,6 +2581,173 @@ class PresentationTests(unittest.TestCase):
             self.assertEqual(config.terminal_link("key", url, io.StringIO()), "key")
         with patch.dict(os.environ, {}, clear=True), patch.object(config.RUNTIME, "run_state", {}):
             self.assertEqual(config.terminal_link("key", url, output), "key")
+            self.assertEqual(
+                config.terminal_link("View Jira Ticket: ONSD-1787", url, output,
+                                     fallback_url=True),
+                f"View Jira Ticket: ONSD-1787 ({url})",
+            )
+            self.assertEqual(
+                config.terminal_link(
+                    "View Jira Ticket: ONSD-1787",
+                    "https://user:secret@jira.example/browse/ONSD-1787",
+                    output,
+                    fallback_url=True,
+                ),
+                "View Jira Ticket: ONSD-1787",
+            )
+
+    def test_outcome_summary_covers_reused_updated_created_and_unchanged(self):
+        config_mock = Mock(
+            jira_base_url="https://jira.example",
+            ado_configs={"ONSD": {"organization_url": "https://dev.azure.com/onsd"}},
+        )
+        cases = [
+            (
+                False, True,
+                {"posted_comments": 0, "skipped_duplicates": 1, "failure_count": 0},
+                "EXISTING_TICKET_REUSED", "JIRA TICKET ALREADY EXISTS",
+                "SUCCESS - Duplicate prevented",
+            ),
+            (
+                False, True,
+                {
+                    "posted_comments": 1,
+                    "new_comments_posted": 0,
+                    "comments_reconciled": 1,
+                    "failure_count": 0,
+                },
+                "EXISTING_TICKET_REUSED", "JIRA TICKET ALREADY EXISTS",
+                "SUCCESS - Duplicate prevented",
+            ),
+            (
+                False, True,
+                {"posted_comments": 1, "skipped_duplicates": 0, "failure_count": 0},
+                "EXISTING_TICKET_UPDATED", "JIRA TICKET ALREADY EXISTS",
+                "SUCCESS - Existing ticket reused and updated",
+            ),
+            (
+                False, False,
+                {"posted_comments": 1, "skipped_duplicates": 0, "failure_count": 0},
+                "EXISTING_TICKET_UPDATED", "JIRA TICKET UPDATED SUCCESSFULLY",
+                "SUCCESS - Existing ticket updated",
+            ),
+            (
+                False, False,
+                {"posted_comments": 0, "skipped_duplicates": 0, "failure_count": 0},
+                "NO_CHANGES_REQUIRED", "JIRA TICKET ALREADY UP TO DATE",
+                "SUCCESS - No changes required",
+            ),
+            (
+                True, False,
+                {"posted_comments": 0, "skipped_duplicates": 0, "failure_count": 0},
+                "NEW_TICKET_CREATED", "JIRA TICKET CREATED SUCCESSFULLY",
+                "SUCCESS - New Jira ticket created",
+            ),
+        ]
+        for created, reused, summary, outcome, heading, result in cases:
+            with self.subTest(outcome=outcome, reused=reused):
+                output = io.StringIO()
+                with patch.object(sync_service.RUNTIME, "config", config_mock), \
+                     patch.object(sync_service.RUNTIME, "run_state", {}), \
+                     patch.object(sync_service.sys, "stdout", output), \
+                     patch.dict(os.environ, {}, clear=True):
+                    self.assertEqual(sync_service._sync_outcome(created, reused, summary), outcome)
+                    sync_service._print_sync_outcome(
+                        outcome, "ONSD-1788", ["207981"], "ONSD", summary,
+                        created, reused,
+                    )
+                text = output.getvalue()
+                self.assertIn(heading, text)
+                self.assertIn("View Jira Ticket: ONSD-1788", text)
+                self.assertIn("View ADO Work Item: 207981", text)
+                self.assertIn(result, text)
+                self.assertIn("Failures: 0", text)
+                if outcome == "EXISTING_TICKET_UPDATED" and reused:
+                    self.assertIn("JIRA TICKET UPDATED SUCCESSFULLY", text)
+                self.assertNotIn("\033", text)
+                self.assertEqual("No new Jira ticket was created." in text, reused)
+
+    def test_unattended_outcome_is_machine_readable_and_link_safe(self):
+        output = io.StringIO()
+        summary = {
+            "posted_comments": 0,
+            "skipped_duplicates": 1,
+            "failure_count": 0,
+            "failures": [],
+        }
+        config_mock = Mock(
+            jira_base_url="https://jira.example",
+            ado_configs={"ONSD": {"organization_url": "https://dev.azure.com/onsd"}},
+        )
+        with patch.object(sync_service.RUNTIME, "config", config_mock), \
+             patch.object(sync_service.RUNTIME, "run_state", {"unattended_mode": True}), \
+             patch.object(sync_service.sys, "stdout", output):
+            sync_service._print_sync_outcome(
+                "EXISTING_TICKET_REUSED", "ONSD-1788", ["207981"], "ONSD",
+                summary, False, True, unattended=True,
+            )
+        record = json.loads(output.getvalue().split(" ", 1)[1])
+        self.assertEqual(record["outcome"], "EXISTING_TICKET_REUSED")
+        self.assertEqual(record["jira_issue_key"], "ONSD-1788")
+        self.assertEqual(record["comments_already_synchronized"], 1)
+        self.assertEqual(record["failures"], 0)
+        self.assertNotIn("\033", output.getvalue())
+
+    def test_multiple_authoritative_jira_matches_require_review(self):
+        runtime_config = Mock(
+            jira_base_url="https://jira.example",
+            ado_configs={"ONSD": {"organization_url": "https://dev.azure.com/onsd"}},
+        )
+        ledger = Mock()
+        ledger.get_created_issue.return_value = None
+        output = io.StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "run_state", {}))
+            stack.enter_context(patch.object(sync_service.sys, "stdout", output))
+            stack.enter_context(patch.object(
+                sync_service.jira_client,
+                "find_jira_issues_by_label",
+                return_value=["ONSD-1788", "ONSD-1789"],
+            ))
+            create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue"))
+            key, reused = sync_service._create_or_reuse_jira_issue(
+                "ONSD", "207981", "fake-token"
+            )
+        self.assertEqual((key, reused), (None, False))
+        create.assert_not_called()
+        self.assertIn("MULTIPLE JIRA MATCHES - REVIEW REQUIRED", output.getvalue())
+        self.assertIn("No ticket was selected or created.", output.getvalue())
+        self.assertIn("View Jira Ticket: ONSD-1788", output.getvalue())
+        self.assertIn("View Jira Ticket: ONSD-1789", output.getvalue())
+        self.assertIn("View ADO Work Item: 207981", output.getvalue())
+
+    def test_unattended_review_outcome_is_machine_readable(self):
+        runtime_config = Mock(
+            jira_base_url="https://jira.example",
+            ado_configs={"ONSD": {"organization_url": "https://dev.azure.com/onsd"}},
+        )
+        output = io.StringIO()
+        with patch.object(sync_service.RUNTIME, "config", runtime_config), \
+             patch.object(sync_service.sys, "stdout", output):
+            sync_service._print_review_required(
+                "Two authoritative matches were found.",
+                "ONSD",
+                "207981",
+                ["ONSD-1788", "ONSD-1789"],
+                multiple=True,
+                unattended=True,
+            )
+        line = output.getvalue().strip()
+        self.assertTrue(line.startswith("SYNCFORGE_OUTCOME "))
+        record = json.loads(line[len("SYNCFORGE_OUTCOME "):])
+        self.assertEqual(record["outcome"], "REVIEW_REQUIRED")
+        self.assertEqual(record["status"], "MULTIPLE JIRA MATCHES - REVIEW REQUIRED")
+        self.assertEqual(record["jira_issue_keys"], ["ONSD-1788", "ONSD-1789"])
+        self.assertFalse(record["created"])
+        self.assertFalse(record["reused"])
+        self.assertNotIn("\033", line)
 
 
 class GroupedReconciliationTests(unittest.TestCase):

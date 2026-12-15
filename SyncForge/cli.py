@@ -135,6 +135,8 @@ def main(argv=None):
         RUNTIME.session = create_http_session()
     RUNTIME.ledger = SyncLedger(LEDGER_PATH, AUDIT_DIR)
     configure_logging(console_level=logging.WARNING if args.quiet else logging.NOTSET)
+    if args.verbose:
+        RUNTIME.logger.setLevel(logging.DEBUG)
     started_at = datetime.now(timezone.utc).isoformat()
     update_run_state(
         "running",

@@ -37,7 +37,7 @@ ANSI_GREEN = "\033[32m"
 ANSI_RESET = "\033[0m"
 
 
-def terminal_link(label, url, stream=None, unattended=False):
+def terminal_link(label, url, stream=None, unattended=False, fallback_url=False):
     stream = stream or sys.stdout
     safe_url = safe_link_url(url)
     supported = (
@@ -51,6 +51,8 @@ def terminal_link(label, url, stream=None, unattended=False):
         and not any(ord(char) < 32 or ord(char) == 127 for char in label)
     ):
         return f"\033]8;;{safe_url}\033\\{label}\033]8;;\033\\"
+    if fallback_url and safe_url:
+        return f"{label} ({safe_url})"
     return label
 
 

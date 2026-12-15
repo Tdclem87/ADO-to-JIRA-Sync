@@ -1,8 +1,10 @@
 import csv
 import hashlib
 import json
+import logging
 import os
 import re
+import sys
 import time
 from urllib.parse import unquote, urlsplit
 
@@ -32,6 +34,8 @@ from config import (
     update_run_state,
     validate_controlled_write,
     terminal_link,
+    ANSI_GREEN,
+    ANSI_RESET,
 )
 from models import RUNTIME
 from network import call_with_retry
@@ -48,6 +52,7 @@ from transforms import (
     jira_comment_matching_text,
     jira_link_node,
     remove_html_formatting,
+    safe_link_url,
 )
 
 
@@ -62,12 +67,181 @@ def _ado_work_item_url(prefix, work_item_id):
 
 def _terminal_ado(prefix, work_item_id, unattended=False, label=None):
     url = _ado_work_item_url(prefix, work_item_id)
-    return terminal_link(label if label is not None else url, url, unattended=unattended)
+    display_label = f"View ADO Work Item: {label or work_item_id}"
+    return terminal_link(
+        display_label, url, unattended=unattended, fallback_url=True
+    )
 
 
 def _terminal_jira(issue_key, unattended=False):
     url = f"{RUNTIME.config.jira_base_url.rstrip('/')}/browse/{issue_key}"
-    return terminal_link(issue_key, url, unattended=unattended)
+    return terminal_link(
+        f"View Jira Ticket: {issue_key}",
+        url,
+        unattended=unattended,
+        fallback_url=True,
+    )
+
+
+def _print_review_required(message, prefix, work_item_id, candidates=(), multiple=False, unattended=False):
+    heading = (
+        "MULTIPLE JIRA MATCHES - REVIEW REQUIRED"
+        if multiple else "MANUAL REVIEW REQUIRED"
+    )
+    if unattended:
+        print("SYNCFORGE_OUTCOME " + json.dumps({
+            "outcome": "REVIEW_REQUIRED",
+            "status": heading,
+            "message": message,
+            "work_item_id": work_item_id,
+            "jira_issue_keys": list(candidates),
+            "jira_urls": [
+                url for url in (
+                    safe_link_url(
+                        f"{RUNTIME.config.jira_base_url.rstrip('/')}/browse/{key}"
+                    )
+                    for key in candidates
+                ) if url
+            ],
+            "ado_url": safe_link_url(_ado_work_item_url(prefix, work_item_id)),
+            "created": False,
+            "reused": False,
+        }, ensure_ascii=False, sort_keys=True))
+        return
+    print_error(heading)
+    print(message)
+    print(f"ADO Work Item: {work_item_id}")
+    print(_terminal_ado(prefix, work_item_id))
+    for candidate in candidates:
+        print(_terminal_jira(candidate))
+
+
+def _sync_outcome(created, reused, summary):
+    failures = summary.get("failure_count", 0)
+    comments_posted = (
+        summary.get("new_comments_posted", summary.get("posted_comments", 0))
+        + summary.get("grouped_comments_posted", 0)
+    )
+    changed = any(
+        summary.get(name, 0) > 0
+        for name in (
+            "posted_status_comments",
+            "posted_field_update_comments",
+            "uploaded_attachments",
+            "linked_attachments",
+        )
+    ) or comments_posted > 0
+    if failures:
+        return "FAILED"
+    if created:
+        return "NEW_TICKET_CREATED"
+    if reused and changed:
+        return "EXISTING_TICKET_UPDATED"
+    if reused:
+        return "EXISTING_TICKET_REUSED"
+    if changed:
+        return "EXISTING_TICKET_UPDATED"
+    return "NO_CHANGES_REQUIRED"
+
+
+def _print_sync_outcome(
+    outcome, issue_key, work_item_inputs, prefix, summary, created, reused,
+    unattended=False,
+):
+    skipped_comments = (
+        summary.get("skipped_duplicates", 0)
+        + summary.get("grouped_comments_skipped", 0)
+    )
+    new_comments_posted = summary.get(
+        "new_comments_posted",
+        summary.get("posted_comments", 0) + summary.get("grouped_comments_posted", 0),
+    )
+    reconciled_comments = summary.get("comments_reconciled", 0)
+    titles = {
+        "NEW_TICKET_CREATED": "JIRA TICKET CREATED SUCCESSFULLY",
+        "EXISTING_TICKET_REUSED": "JIRA TICKET ALREADY EXISTS",
+        "EXISTING_TICKET_UPDATED": (
+            "JIRA TICKET ALREADY EXISTS" if reused
+            else "JIRA TICKET UPDATED SUCCESSFULLY"
+        ),
+        "NO_CHANGES_REQUIRED": "JIRA TICKET ALREADY UP TO DATE",
+        "FAILED": "SYNCHRONIZATION FAILED",
+    }
+    result_messages = {
+        "NEW_TICKET_CREATED": "SUCCESS - New Jira ticket created",
+        "EXISTING_TICKET_REUSED": "SUCCESS - Duplicate prevented",
+        "EXISTING_TICKET_UPDATED": (
+            "SUCCESS - Existing ticket reused and updated" if reused
+            else "SUCCESS - Existing ticket updated"
+        ),
+        "NO_CHANGES_REQUIRED": "SUCCESS - No changes required",
+        "FAILED": "FAILED",
+    }
+    result_message = result_messages[outcome]
+    if unattended:
+        print("SYNCFORGE_OUTCOME " + json.dumps({
+            "outcome": outcome,
+            "jira_issue_key": issue_key,
+            "work_item_ids": work_item_inputs,
+            "created": created,
+            "reused": reused,
+            "new_comments_posted": new_comments_posted,
+            "comments_reconciled": reconciled_comments,
+            "comments_already_synchronized": skipped_comments,
+            "failures": summary.get("failure_count", 0),
+            "result": result_message,
+            "jira_url": safe_link_url(
+                f"{RUNTIME.config.jira_base_url.rstrip('/')}/browse/{issue_key}"
+            ) if issue_key else None,
+            "ado_urls": [
+                url for url in (
+                    safe_link_url(_ado_work_item_url(prefix, item))
+                    for item in work_item_inputs
+                ) if url
+            ],
+        }, ensure_ascii=False, sort_keys=True))
+    else:
+        title = titles[outcome]
+        if outcome == "FAILED":
+            print_error(title)
+        elif (
+            os.environ.get("NO_COLOR") is None
+            and hasattr(sys.stdout, "isatty")
+            and sys.stdout.isatty()
+        ):
+            print(f"{ANSI_GREEN}{title}{ANSI_RESET}")
+        else:
+            print(title)
+        if reused:
+            print("No new Jira ticket was created.")
+        if work_item_inputs:
+            print(f"ADO Work Item: {work_item_inputs[0]}")
+        if issue_key:
+            print(f"Existing Jira: {issue_key}" if reused else f"Jira Ticket: {issue_key}")
+            print(_terminal_jira(issue_key, unattended))
+        if work_item_inputs:
+            print(_terminal_ado(prefix, work_item_inputs[0], unattended))
+        print(f"Comments already synchronized: {skipped_comments}")
+        print(f"New comments posted: {new_comments_posted}")
+        if reconciled_comments:
+            print(f"Comments reconciled after uncertain responses: {reconciled_comments}")
+        print(f"Failures: {summary.get('failure_count', 0)}")
+        if outcome == "FAILED" and summary.get("failures"):
+            print_error(f"Action required: {summary['failures'][0]}")
+        elif reused:
+            status = "updated" if outcome == "EXISTING_TICKET_UPDATED" else "up to date"
+            if outcome == "EXISTING_TICKET_UPDATED":
+                print("JIRA TICKET UPDATED SUCCESSFULLY")
+            print(f"Existing synchronization status: {status}.")
+        print(f"Result: {result_message}")
+
+    if LOGGER.isEnabledFor(logging.DEBUG):
+        print("\nDetailed synchronization statistics")
+        for name, value in summary.items():
+            if name not in {"failures", "failure_details"}:
+                print(f"{name}: {value}")
+        for failure in summary.get("failures", []):
+            print_error(f"- {failure}")
 
 
 def _confirm_sync(jira_issue_key):
@@ -1195,14 +1369,9 @@ def _create_or_reuse_jira_issue(
                 )
                 if preview_only:
                     print(
-                        f"Preview: reuse verified Jira issue "
-                        f"{_terminal_jira(claim['jira_issue_key'], unattended)} for ADO "
-                        f"{_terminal_ado(prefix, work_item_id, unattended, str(work_item_id))}."
-                    )
-                else:
-                    print(
-                        f"Jira issue {_terminal_jira(claim['jira_issue_key'], unattended)} reuses "
-                        f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended)}"
+                        f"Preview: verified existing Jira issue "
+                        f"{_terminal_jira(jira_issue_key, unattended)} for ADO "
+                        f"{_terminal_ado(prefix, work_item_id, unattended)}."
                     )
                 return jira_issue_key, True
             RUNTIME.ledger.record_matching_decision(
@@ -1211,8 +1380,13 @@ def _create_or_reuse_jira_issue(
                 candidates=[ledger_mapping["jira_issue_key"], claim["jira_issue_key"]],
                 details={"reason": "ledger/creation claim conflict"},
             )
-            print_error(
-                f"Conflicting Jira mappings for ADO {work_item_id}; manual review is required."
+            _print_review_required(
+                f"Conflicting verified Jira mappings: {ledger_mapping['jira_issue_key']} "
+                f"and {claim['jira_issue_key']}. No ticket was created.",
+                prefix,
+                work_item_id,
+                [ledger_mapping["jira_issue_key"], claim["jira_issue_key"]],
+                unattended=unattended,
             )
             return None, False
 
@@ -1258,16 +1432,6 @@ def _create_or_reuse_jira_issue(
                 candidates=[jira_issue_key],
                 details={"source": "ledger"},
             )
-            if preview_only:
-                print(
-                    f"Preview: reuse ledger-mapped Jira issue {_terminal_jira(jira_issue_key, unattended)} "
-                    f"for ADO {_terminal_ado(prefix, work_item_id, unattended, str(work_item_id))}."
-                )
-            else:
-                print(
-                    f"Jira issue {_terminal_jira(jira_issue_key, unattended)} reuses "
-                    f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended)}"
-                )
             try:
                 marker_matches = jira_client.find_jira_issues_by_label(
                     prefix,
@@ -1288,6 +1452,15 @@ def _create_or_reuse_jira_issue(
                     source_url,
                     candidates=marker_matches,
                 )
+                _print_review_required(
+                    "More than one Jira issue has the duplicate-prevention marker; "
+                    "no issue was selected and no ticket was created.",
+                    prefix,
+                    work_item_id,
+                    marker_matches,
+                    multiple=True,
+                    unattended=unattended,
+                )
                 return None, False
             if marker_matches and jira_issue_key.casefold() != marker_matches[0].casefold():
                 RUNTIME.ledger.record_matching_decision(
@@ -1303,6 +1476,14 @@ def _create_or_reuse_jira_issue(
                         *marker_matches,
                     ],
                     details={"reason": "ledger/Jira mapping conflict"},
+                )
+                _print_review_required(
+                    f"The verified ledger mapping {jira_issue_key} conflicts with "
+                    f"the Jira marker match {marker_matches[0]}; no ticket was created.",
+                    prefix,
+                    work_item_id,
+                    [jira_issue_key, marker_matches[0]],
+                    unattended=unattended,
                 )
                 return None, False
             return jira_issue_key, True
@@ -1349,11 +1530,15 @@ def _create_or_reuse_jira_issue(
                 source_url,
                 candidates=existing_issues,
         )
-        if preview_only:
-                print(
-                    f"Preview: manual review required; multiple authoritative "
-                    f"Jira matches: {', '.join(existing_issues)}"
-                )
+        _print_review_required(
+            f"Multiple authoritative Jira matches were found: "
+            f"{', '.join(existing_issues)}. No ticket was selected or created.",
+            prefix,
+            work_item_id,
+            existing_issues,
+            multiple=True,
+            unattended=unattended,
+        )
         return None, False
     if existing_issues:
         jira_issue_key = existing_issues[0]
@@ -1372,12 +1557,14 @@ def _create_or_reuse_jira_issue(
                 ],
                 details={"reason": "ledger/Jira mapping conflict"},
             )
-            if preview_only:
-                print(
-                    f"Preview: manual review required; ledger maps to "
-                    f"{ledger_mapping['jira_issue_key']} but authoritative "
-                    f"Jira search found {jira_issue_key}."
-                )
+            _print_review_required(
+                f"The ledger maps to {ledger_mapping['jira_issue_key']} but "
+                f"authoritative Jira search found {jira_issue_key}.",
+                prefix,
+                work_item_id,
+                [ledger_mapping["jira_issue_key"], jira_issue_key],
+                unattended=unattended,
+            )
             return None, False
         if not preview_only:
             RUNTIME.ledger.save_created_issue(
@@ -1399,15 +1586,9 @@ def _create_or_reuse_jira_issue(
         )
         if preview_only:
             print(
-                f"Preview: reuse Jira issue {_terminal_jira(jira_issue_key, unattended)} discovered "
-                f"through an authoritative ADO reference."
-            )
-        else:
-            print(
-                f"Found authoritative Jira issue {_terminal_jira(jira_issue_key, unattended)}; reusing it."
-            )
-            print(
-                f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended)}"
+                f"Preview: verified existing Jira issue "
+                f"{_terminal_jira(jira_issue_key, unattended)} discovered "
+                "through an authoritative ADO reference."
             )
         return jira_issue_key, True
 
@@ -1457,7 +1638,7 @@ def _create_or_reuse_jira_issue(
     )
     print("\nJira ticket creation preview")
     print(f"Azure DevOps organization prefix: {prefix}")
-    print(f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended, str(work_item_id))}")
+    print(_terminal_ado(prefix, work_item_id, unattended))
     print(f"Jira project: {prefix}")
     print(f"Jira issue type: {issue_type['name']}")
     print(f"Summary: {summary}")
@@ -1547,8 +1728,6 @@ def _create_or_reuse_jira_issue(
             jira_issue_key,
             work_item_id,
         )
-        print(f"Created Jira issue {_terminal_jira(jira_issue_key, unattended)}.")
-        print(f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended)}")
         return jira_issue_key, False
     if not _confirm_jira_issue_creation():
         update_run_state(
@@ -1629,8 +1808,6 @@ def _create_or_reuse_jira_issue(
         jira_issue_key,
         work_item_id,
     )
-    print(f"Created Jira issue {_terminal_jira(jira_issue_key, unattended)}.")
-    print(f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended)}")
     return jira_issue_key, False
 
 
@@ -1774,10 +1951,7 @@ def _run_bulk_sync(prefix, work_item_ids):
     print(f"Skipped work items: {summary['skipped']}")
     print(f"Failed work items: {summary['failed']}")
     for work_item_id in work_item_ids:
-        print(
-            f"ADO work item {work_item_id}: "
-            f"{_terminal_ado(prefix, work_item_id)}"
-        )
+        print(_terminal_ado(prefix, work_item_id))
 
     run_id = RUNTIME.run_id
     for work_item_id in work_item_ids:
@@ -2016,6 +2190,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
         ensure_setup()
         ensure_environment_variables()
     created_issue = False
+    reused_issue = False
     target = target_override or get_sync_target()
     creating_issue = target["mode"] in {"create", "bulk_create"}
     if creating_issue:
@@ -2088,6 +2263,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 "work_item_id": work_item_id,
                 "preview": True,
                 "created": False,
+                "reused": reused_issue,
             }
         if jira_issue_key is None:
             return {
@@ -2095,6 +2271,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 "work_item_id": work_item_id,
                 "cancelled": True,
                 "created": False,
+                "reused": False,
             }
         created_issue = not reused_issue
         update_run_state(
@@ -2899,6 +3076,8 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             )
 
     grouped_posted_count = 0
+    new_comments_posted_count = 0
+    comments_reconciled_count = 0
     grouped_skipped_count = 0
     if grouping_enabled:
         for group in update_groups:
@@ -3026,6 +3205,10 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                         grouped_skipped_count += 1
                     else:
                         grouped_posted_count += 1
+                        if outcome == "reconciled":
+                            comments_reconciled_count += 1
+                        else:
+                            new_comments_posted_count += 1
                     LOGGER.info(
                         "%s grouped %s update for ADO work item %s.",
                         outcome.capitalize(),
@@ -3189,7 +3372,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 marker,
                 legacy_text,
                 source_url=_ado_work_item_url(comment["ADO"], comment["WorkItemId"]),
-                display_title="Engineering comment",
+                display_title="ADO Comments",
             )
             target_id = target_comment.get("id") if target_comment else None
             _complete_ledger_event(
@@ -3220,6 +3403,10 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 },
             )
             posted_count += 1
+            if outcome == "reconciled":
+                comments_reconciled_count += 1
+            else:
+                new_comments_posted_count += 1
             if reimported_deleted_comment:
                 LOGGER.info("Re-imported a deleted Jira comment from ADO.")
             else:
@@ -3616,34 +3803,10 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
         skipped_count,
         len(failures),
     )
-    print("\nSync summary")
-    print(f"Run ID: {RUNTIME.run_id}")
-    print(f"Jira issue: {_terminal_jira(jira_issue_key, unattended)}")
-    for work_item_input in work_item_inputs or []:
-        print(
-            f"ADO work item {work_item_input}: "
-            f"{_terminal_ado(jira_prefix, work_item_input, unattended)}"
-        )
-    print(f"Comments posted or reconciled: {posted_count}")
-    print(f"Comments skipped as duplicates: {skipped_count}")
-    print(f"State updates posted: {status_posted_count}")
-    print(f"State updates skipped: {status_skipped_count}")
-    print(f"Field revisions posted: {field_update_posted_count}")
-    print(f"Field revisions skipped: {field_skipped_count}")
-    print(f"Attachments uploaded: {uploaded_attachment_count}")
-    print(f"Attachments reconciled after retry: {reconciled_attachment_count}")
-    print(f"Attachments linked as fallbacks: {linked_attachment_count}")
-    if grouping_enabled:
-        print(f"Grouped Jira comments posted: {grouped_posted_count}")
-        print(f"Grouped Jira comments skipped as duplicates: {grouped_skipped_count}")
-    if failures:
-        print_error(f"Failures: {len(failures)}")
-    else:
-        print(f"Failures: {len(failures)}")
-    for failure in failures:
-        print_error(f"- {failure}")
     run_summary = {
         "posted_comments": posted_count,
+        "new_comments_posted": new_comments_posted_count,
+        "comments_reconciled": comments_reconciled_count,
         "posted_status_comments": status_posted_count,
         "skipped_status_updates": status_skipped_count,
         "posted_field_update_comments": field_update_posted_count,
@@ -3658,6 +3821,18 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
         "failure_details": failures,
         "failure_count": len(failures),
     }
+    outcome = _sync_outcome(created_issue, reused_issue, run_summary)
+    run_summary["outcome"] = outcome
+    _print_sync_outcome(
+        outcome,
+        jira_issue_key,
+        work_item_inputs,
+        jira_prefix,
+        run_summary,
+        created_issue,
+        reused_issue,
+        unattended,
+    )
     _record_decision(
         jira_issue_key,
         "run",
@@ -3701,6 +3876,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             work_item_inputs[0] if work_item_inputs else None
         ),
         "created": created_issue,
+        "reused": reused_issue,
         "summary": run_summary,
     }
 

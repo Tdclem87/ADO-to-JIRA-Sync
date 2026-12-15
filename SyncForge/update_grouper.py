@@ -70,6 +70,12 @@ def _event_marker(source_org, project, work_item_id, category, window, source_ev
     return f"[SYNCFORGE_GROUP:{digest}]"
 
 
+def _display_category(category):
+    if category == CATEGORY_COMMENTS:
+        return "ADO Comments"
+    return category.replace("_", " ").title()
+
+
 def classify_field(field_update, config):
     fields = field_update.get("fields", {}) or {}
     critical = config.get("critical", {}) or {}
@@ -262,7 +268,7 @@ def render_group(group, format_timestamp=None):
         "Azure DevOps grouped update",
         f"Source: {group['source_org']}/{group['project']} "
         f"work item {group['work_item_id']}",
-        f"Category: {group['category'].replace('_', ' ').title()}",
+        f"Category: {_display_category(group['category'])}",
         f"Window: {group['window']}",
         "",
     ]
@@ -286,7 +292,7 @@ def render_group(group, format_timestamp=None):
     ]
 
     if comments:
-        lines.append("Engineering comments")
+        lines.append("ADO Comments")
         for comment in comments:
             lines.append(
                 f"- Created by: {comment.get('CommentCreatedBy', 'Unknown')}"
@@ -346,7 +352,7 @@ def render_group_adf(group, format_timestamp=None):
     content = []
     metadata = [
         f"ADO work item: {group['work_item_id']}",
-        f"Category: {group['category'].replace('_', ' ').title()}",
+        f"Category: {_display_category(group['category'])}",
         f"Grouping window: {group['window']}",
     ]
 
@@ -362,7 +368,7 @@ def render_group_adf(group, format_timestamp=None):
     attachments = [p for p in group["payloads"] if "url" in p and "name" in p]
 
     if comments:
-        heading("Engineering comments")
+        heading("ADO Comments")
         for comment in comments:
             author = comment.get("CommentCreatedBy") or "Unknown"
             timestamp = format_timestamp(comment.get("CommentCreatedDate"))
