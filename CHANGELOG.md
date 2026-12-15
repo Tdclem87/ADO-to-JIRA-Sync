@@ -20,6 +20,7 @@ Notable user-visible changes are recorded here for each release.
 
 - All 216 offline regression tests pass. Generated description and comment ADF was validated against Atlassian's published schema.
 - CLI startup verified with `--help`; no production Jira or ADO writes were performed.
+- Confirmation prompt tests strip ANSI formatting before comparing text; green CLI prompt behavior is unchanged.
 
 ## [1.5.0] - 2026-12-13
 

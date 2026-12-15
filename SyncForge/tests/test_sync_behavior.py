@@ -1,6 +1,7 @@
 import json
 import io
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -28,6 +29,12 @@ from transforms import (
     ado_html_to_jira_adf_content, get_attachment_filename, get_jira_comment_text,
     jira_comment_matching_text, safe_link_url,
 )
+
+ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def strip_ansi(text):
+    return ANSI_ESCAPE.sub("", text)
 
 
 class QueueMonitorTests(unittest.TestCase):
@@ -1361,7 +1368,7 @@ class ConfigurationSetupTests(unittest.TestCase):
 
         self.assertEqual(responses, [True, True, False, False, False])
         self.assertEqual(
-            prompt.call_args_list[0].args[0],
+            strip_ansi(prompt.call_args_list[0].args[0]),
             "Create this Jira ticket? (yes/no): ",
         )
 
@@ -3292,7 +3299,7 @@ class SyncLedgerTests(unittest.TestCase):
             self.assertFalse(sync_service._confirm_sync("PROJ-7"))
 
         self.assertEqual(
-            prompt.call_args_list[0].args[0],
+            strip_ansi(prompt.call_args_list[0].args[0]),
             "Post the planned updates to Jira issue PROJ-7? (yes/no): ",
         )
 
