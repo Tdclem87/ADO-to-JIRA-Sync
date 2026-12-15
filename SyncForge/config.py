@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 from models import AppConfig, RUNTIME
 import ado_client
 from network import create_http_session
+from transforms import safe_link_url
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -34,6 +35,23 @@ DEFAULT_MAX_ATTACHMENT_SIZE_MB = 100
 ANSI_RED = "\033[31m"
 ANSI_GREEN = "\033[32m"
 ANSI_RESET = "\033[0m"
+
+
+def terminal_link(label, url, stream=None, unattended=False):
+    stream = stream or sys.stdout
+    safe_url = safe_link_url(url)
+    supported = (
+        os.environ.get("WT_SESSION")
+        or os.environ.get("TERM_PROGRAM") in {"vscode", "iTerm.app", "WezTerm"}
+        or os.environ.get("VTE_VERSION")
+    )
+    if (
+        safe_url and supported and hasattr(stream, "isatty") and stream.isatty()
+        and not unattended and not RUNTIME.run_state.get("unattended_mode", False)
+        and not any(ord(char) < 32 or ord(char) == 127 for char in label)
+    ):
+        return f"\033]8;;{safe_url}\033\\{label}\033]8;;\033\\"
+    return label
 
 
 class NavigationBack(Exception):

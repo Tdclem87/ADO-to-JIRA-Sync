@@ -13,7 +13,7 @@ from msrest.authentication import BasicAuthentication
 import ado_client
 import jira_client
 from queue_monitor import QueueMonitor, record_discovery
-from update_grouper import group_updates, render_group
+from update_grouper import group_updates, render_group, render_group_adf
 from config import (
     APP_VERSION,
     BASE_DIR,
@@ -31,6 +31,7 @@ from config import (
     parse_bulk_work_item_ids,
     update_run_state,
     validate_controlled_write,
+    terminal_link,
 )
 from models import RUNTIME
 from network import call_with_retry
@@ -45,6 +46,7 @@ from transforms import (
     get_comment_author,
     get_jira_comment_text,
     jira_comment_matching_text,
+    jira_link_node,
     remove_html_formatting,
 )
 
@@ -56,6 +58,16 @@ PREFLIGHT_TEXT_WARNING_CHARS = 30000
 def _ado_work_item_url(prefix, work_item_id):
     organization_url = RUNTIME.config.ado_configs[prefix]["organization_url"].rstrip("/")
     return f"{organization_url}/_workitems/edit/{work_item_id}"
+
+
+def _terminal_ado(prefix, work_item_id, unattended=False, label=None):
+    url = _ado_work_item_url(prefix, work_item_id)
+    return terminal_link(label if label is not None else url, url, unattended=unattended)
+
+
+def _terminal_jira(issue_key, unattended=False):
+    url = f"{RUNTIME.config.jira_base_url.rstrip('/')}/browse/{issue_key}"
+    return terminal_link(issue_key, url, unattended=unattended)
 
 
 def _confirm_sync(jira_issue_key):
@@ -179,8 +191,8 @@ def _format_status_update_body(status_update):
 def _format_field_update_body(field_update):
     field_lines = [
         f"{format_ado_field_name(field_name)}: "
-        f"{format_ado_field_value(change['old_value'])} -> "
-        f"{format_ado_field_value(change['new_value'])}"
+        f"{format_ado_field_value(change['old_value'], max_length=None)} → "
+        f"{format_ado_field_value(change['new_value'], max_length=None)}"
         for field_name, change in field_update["fields"].items()
     ]
     return "Updated fields:\n" + "\n".join(field_lines)
@@ -448,16 +460,23 @@ def _post_or_reconcile_comment(
     jira_api_token,
     marker,
     legacy_text=None,
+    source_url=None,
+    display_title=None,
 ):
     for attempt in range(4):
         try:
+            kwargs = {"sync_marker": marker}
+            if source_url:
+                kwargs["source_url"] = source_url
+            if display_title:
+                kwargs["display_title"] = display_title
             created = jira_client.add_jira_comment(
                 jira_issue_key,
                 header,
                 body,
                 attachment_links,
                 jira_api_token,
-                sync_marker=marker,
+                **kwargs,
             )
             return created, "posted"
         except requests.RequestException as error:
@@ -1051,12 +1070,7 @@ def _build_jira_issue_description(prefix, work_item_id, ado_fields):
         {
             "type": "paragraph",
             "content": [
-                {"type": "text", "text": f"ADO work item {work_item_id}: "},
-                {
-                    "type": "text",
-                    "text": source_url,
-                    "marks": [{"type": "link", "attrs": {"href": source_url}}],
-                },
+                jira_link_node(f"View ADO Work Item {work_item_id}", source_url),
             ],
         }
     ]
@@ -1182,12 +1196,13 @@ def _create_or_reuse_jira_issue(
                 if preview_only:
                     print(
                         f"Preview: reuse verified Jira issue "
-                        f"{claim['jira_issue_key']} for ADO {work_item_id}."
+                        f"{_terminal_jira(claim['jira_issue_key'], unattended)} for ADO "
+                        f"{_terminal_ado(prefix, work_item_id, unattended, str(work_item_id))}."
                     )
                 else:
                     print(
-                        f"Jira issue {claim['jira_issue_key']} reuses "
-                        f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}"
+                        f"Jira issue {_terminal_jira(claim['jira_issue_key'], unattended)} reuses "
+                        f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended)}"
                     )
                 return jira_issue_key, True
             RUNTIME.ledger.record_matching_decision(
@@ -1245,13 +1260,13 @@ def _create_or_reuse_jira_issue(
             )
             if preview_only:
                 print(
-                    f"Preview: reuse ledger-mapped Jira issue {jira_issue_key} "
-                    f"for ADO {work_item_id}."
+                    f"Preview: reuse ledger-mapped Jira issue {_terminal_jira(jira_issue_key, unattended)} "
+                    f"for ADO {_terminal_ado(prefix, work_item_id, unattended, str(work_item_id))}."
                 )
             else:
                 print(
-                    f"Jira issue {jira_issue_key} reuses "
-                    f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}"
+                    f"Jira issue {_terminal_jira(jira_issue_key, unattended)} reuses "
+                    f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended)}"
                 )
             try:
                 marker_matches = jira_client.find_jira_issues_by_label(
@@ -1384,15 +1399,15 @@ def _create_or_reuse_jira_issue(
         )
         if preview_only:
             print(
-                f"Preview: reuse Jira issue {jira_issue_key} discovered "
+                f"Preview: reuse Jira issue {_terminal_jira(jira_issue_key, unattended)} discovered "
                 f"through an authoritative ADO reference."
             )
         else:
             print(
-                f"Found authoritative Jira issue {jira_issue_key}; reusing it."
+                f"Found authoritative Jira issue {_terminal_jira(jira_issue_key, unattended)}; reusing it."
             )
             print(
-                f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}"
+                f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended)}"
             )
         return jira_issue_key, True
 
@@ -1442,7 +1457,7 @@ def _create_or_reuse_jira_issue(
     )
     print("\nJira ticket creation preview")
     print(f"Azure DevOps organization prefix: {prefix}")
-    print(f"ADO work item: {work_item_id}")
+    print(f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended, str(work_item_id))}")
     print(f"Jira project: {prefix}")
     print(f"Jira issue type: {issue_type['name']}")
     print(f"Summary: {summary}")
@@ -1532,8 +1547,8 @@ def _create_or_reuse_jira_issue(
             jira_issue_key,
             work_item_id,
         )
-        print(f"Created Jira issue {jira_issue_key}.")
-        print(f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}")
+        print(f"Created Jira issue {_terminal_jira(jira_issue_key, unattended)}.")
+        print(f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended)}")
         return jira_issue_key, False
     if not _confirm_jira_issue_creation():
         update_run_state(
@@ -1614,8 +1629,8 @@ def _create_or_reuse_jira_issue(
         jira_issue_key,
         work_item_id,
     )
-    print(f"Created Jira issue {jira_issue_key}.")
-    print(f"ADO work item: {_ado_work_item_url(prefix, work_item_id)}")
+    print(f"Created Jira issue {_terminal_jira(jira_issue_key, unattended)}.")
+    print(f"ADO work item: {_terminal_ado(prefix, work_item_id, unattended)}")
     return jira_issue_key, False
 
 
@@ -1761,7 +1776,7 @@ def _run_bulk_sync(prefix, work_item_ids):
     for work_item_id in work_item_ids:
         print(
             f"ADO work item {work_item_id}: "
-            f"{_ado_work_item_url(prefix, work_item_id)}"
+            f"{_terminal_ado(prefix, work_item_id)}"
         )
 
     run_id = RUNTIME.run_id
@@ -2603,9 +2618,11 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
     )
     print("\nSync preflight")
     print(f"Run ID: {RUNTIME.run_id}")
-    print(f"Jira issue: {jira_issue_key}")
+    print(f"Jira issue: {_terminal_jira(jira_issue_key, unattended)}")
     print(f"Source organizations: {', '.join(preflight['source_orgs'])}")
-    print(f"ADO work items: {', '.join(work_item_inputs)}")
+    print("ADO work items: " + ", ".join(
+        _terminal_ado(jira_prefix, item, unattended, str(item)) for item in work_item_inputs
+    ))
     print(
         f"Comments: {comments_to_post} to post, "
         f"{comments_already_synced} already synced/present"
@@ -2956,7 +2973,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                         if item["url"] in fallback_links
                     )
 
-                body = render_group(group, format_timestamp=format_ado_timestamp)
+                body = render_group_adf(group, format_timestamp=format_ado_timestamp)
                 # Include the legacy marker so Jira-side reconciliation also
                 # recognizes comments posted before the SyncForge rebrand.
                 legacy_group_marker = (
@@ -2981,6 +2998,8 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                             jira_api_token,
                             marker,
                             legacy_text=legacy_group_marker,
+                            source_url=f"{group['source_org'].rstrip('/')}/_workitems/edit/{group['work_item_id']}",
+                            display_title="Grouped Azure DevOps update",
                         )
                     target_id = target_comment.get("id") if target_comment else None
                     if not target_id:
@@ -3164,11 +3183,13 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             target_comment, outcome = _post_or_reconcile_comment(
                 jira_issue_key,
                 comment_header,
-                comment["PlainText"],
+                {"content": ado_html_to_jira_adf_content(comment["CommentText"] or comment["PlainText"])},
                 attachment_links,
                 jira_api_token,
                 marker,
                 legacy_text,
+                source_url=_ado_work_item_url(comment["ADO"], comment["WorkItemId"]),
+                display_title="Engineering comment",
             )
             target_id = target_comment.get("id") if target_comment else None
             _complete_ledger_event(
@@ -3314,6 +3335,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 jira_api_token,
                 marker,
                 legacy_text,
+                source_url=f"{source_org.rstrip('/')}/_workitems/edit/{work_item_status['work_item_id']}",
             )
             status_posted_count += 1
             seen_status_markers.add(status_identity)
@@ -3463,6 +3485,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 jira_api_token,
                 marker,
                 legacy_text,
+                source_url=f"{source_org.rstrip('/')}/_workitems/edit/{field_update['work_item_id']}",
             )
             field_update_posted_count += 1
             seen_field_update_markers.add(field_identity)
@@ -3595,11 +3618,11 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
     )
     print("\nSync summary")
     print(f"Run ID: {RUNTIME.run_id}")
-    print(f"Jira issue: {jira_issue_key}")
+    print(f"Jira issue: {_terminal_jira(jira_issue_key, unattended)}")
     for work_item_input in work_item_inputs or []:
         print(
             f"ADO work item {work_item_input}: "
-            f"{_ado_work_item_url(jira_prefix, work_item_input)}"
+            f"{_terminal_ado(jira_prefix, work_item_input, unattended)}"
         )
     print(f"Comments posted or reconciled: {posted_count}")
     print(f"Comments skipped as duplicates: {skipped_count}")

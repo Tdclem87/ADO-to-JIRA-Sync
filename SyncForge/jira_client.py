@@ -8,7 +8,9 @@ import requests
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 
 from models import RUNTIME
-from transforms import get_attachment_filename, get_jira_comment_text, jira_text_nodes
+from transforms import (
+    get_attachment_filename, get_jira_comment_text, jira_link_node, jira_text_nodes,
+)
 
 
 def _jira_response_error_details(response):
@@ -511,19 +513,48 @@ def add_jira_comment(
     attachment_links,
     jira_api_token,
     sync_marker=None,
+    source_url=None,
+    display_title=None,
 ):
     config = RUNTIME.config
     header_title, separator, header_details = comment_header.partition("\n")
     content = []
-    if header_title:
+    if display_title or header_title:
         content.append(
             {
                 "type": "heading",
                 "attrs": {"level": 3},
-                "content": jira_text_nodes(header_title),
+                "content": jira_text_nodes(display_title or header_title),
             }
         )
-    if comment_body:
+    metadata = []
+    if separator and header_details:
+        details = [line for line in header_details.splitlines() if line.strip()]
+        if header_title == "Azure DevOps comment":
+            author = next(
+                (line.partition(": ")[2] for line in details
+                 if line.startswith("Created by: ")),
+                "Unknown",
+            )
+            timestamp = next(
+                (line.partition(": ")[2] for line in details
+                 if line.startswith("Created: ")),
+                "Unknown",
+            )
+            content.append({
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": author, "marks": [{"type": "strong"}]},
+                    {"type": "text", "text": f" · {timestamp}",
+                     "marks": [{"type": "textColor", "attrs": {"color": "#6B778C"}}]},
+                ],
+            })
+        else:
+            metadata.extend(details)
+    if isinstance(comment_body, dict):
+        content.extend(comment_body["content"])
+        metadata.extend(comment_body.get("metadata", []))
+    elif comment_body:
         body_lines = comment_body.splitlines()
         metadata_labels = ("Changed by:", "Changed:", "Created by:", "Created:")
         metadata_lines = [
@@ -593,48 +624,7 @@ def add_jira_comment(
                     }
                 )
 
-        metadata = []
-        if separator and header_details:
-            metadata.extend(
-                line for line in header_details.splitlines() if line.strip()
-            )
         metadata.extend(line for line in metadata_lines if line.strip())
-        if metadata:
-            content.append(
-                {
-                    "type": "paragraph",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": " · ".join(metadata),
-                            "marks": [
-                                {
-                                    "type": "textColor",
-                                    "attrs": {"color": "#6B778C"},
-                                }
-                            ],
-                        }
-                    ],
-                }
-            )
-    elif separator and header_details:
-        content.append(
-            {
-                "type": "paragraph",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": header_details,
-                        "marks": [
-                            {
-                                "type": "textColor",
-                                "attrs": {"color": "#6B778C"},
-                            }
-                        ],
-                    }
-                ],
-            }
-        )
     if attachment_links:
         content.append(
             {
@@ -643,42 +633,34 @@ def add_jira_comment(
                 "content": [{"type": "text", "text": "Attachments:"}],
             }
         )
-    if sync_marker:
-        content.append(
-        {
+    for attachment in attachment_links:
+        content.append({
             "type": "paragraph",
-            "content": [
-                {
-                    "type": "text",
-                    "text": f"Sync reference: {sync_marker.strip('[]')}",
-                    "marks": [
-                        {
-                            "type": "textColor",
-                            "attrs": {"color": "#6B778C"},
-                        }
-                    ],
-                }
-            ],
-        }
-        )
-        for attachment in attachment_links:
-            content.append(
-                {
-                    "type": "paragraph",
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": attachment["filename"],
-                            "marks": [
-                                {
-                                    "type": "link",
-                                    "attrs": {"href": attachment["url"]},
-                                }
-                            ],
-                        }
-                    ],
-                }
-            )
+            "content": [jira_link_node(attachment["filename"], attachment["url"])],
+        })
+    if source_url:
+        work_item_id = source_url.rstrip("/").rsplit("/", 1)[-1]
+        label = f"View ADO Work Item {work_item_id}" if work_item_id.isdigit() else "View ADO work item"
+        content.append({
+            "type": "paragraph",
+            "content": [jira_link_node(label, source_url)],
+        })
+    if metadata:
+        content.append({
+            "type": "paragraph",
+            "content": [{
+                "type": "text", "text": " · ".join(metadata),
+                "marks": [{"type": "textColor", "attrs": {"color": "#6B778C"}}],
+            }],
+        })
+    if sync_marker:
+        content.append({
+            "type": "paragraph",
+            "content": [{
+                "type": "text", "text": f"Sync reference: {sync_marker.strip('[]')}",
+                "marks": [{"type": "textColor", "attrs": {"color": "#6B778C"}}],
+            }],
+        })
     response = _post_with_rate_limit_retry(
         f"{config.jira_base_url}/rest/api/3/issue/{issue_key}/comment",
         auth=(config.jira_email, jira_api_token),
@@ -726,16 +708,7 @@ def add_jira_comment_attachments(
             {
                 "type": "paragraph",
                 "content": [
-                    {
-                        "type": "text",
-                        "text": attachment["filename"],
-                        "marks": [
-                            {
-                                "type": "link",
-                                "attrs": {"href": attachment["url"]},
-                            }
-                        ],
-                    }
+                    jira_link_node(attachment["filename"], attachment["url"])
                 ],
             }
         )

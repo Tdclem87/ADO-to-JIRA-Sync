@@ -2,6 +2,25 @@
 
 Notable user-visible changes are recorded here for each release.
 
+## [1.6.0] - 2026-12-14
+
+### Added
+
+- Validated native ADF links to ADO work items in Jira descriptions and comments, without repeating the destination URL as visible text.
+- Clickable OSC 8 ticket references in supported interactive terminals, with plain-text fallback for unattended and unsupported terminals.
+
+### Changed
+
+- Engineering comments preserve source paragraphs and lists, with a context-specific heading, bold author, and muted timestamp.
+- Grouped Jira comments distinguish engineering comments, field updates, status changes, and attachments before secondary metadata.
+- Jira comment field labels and synchronization metadata use clearer formatting. Formatting changes do not trigger reposts or rewrites of existing comments.
+- README documents the ticket-link and comment presentation behavior.
+
+### Testing
+
+- All 216 offline regression tests pass. Generated description and comment ADF was validated against Atlassian's published schema.
+- CLI startup verified with `--help`; no production Jira or ADO writes were performed.
+
 ## [1.5.0] - 2026-12-13
 
 ### Added

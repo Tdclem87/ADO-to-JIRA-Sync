@@ -5,7 +5,44 @@ import re
 from datetime import datetime, timezone
 from email.message import Message
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from urllib.parse import parse_qs, parse_qsl, unquote, urljoin, urlparse
+
+
+def safe_link_url(value):
+    """Return a URL only when it is safe to expose as a hyperlink."""
+    if not isinstance(value, str) or not value or "\\" in value or any(
+        ord(char) <= 32 or ord(char) == 127 for char in unquote(value)
+    ):
+        return None
+    try:
+        parsed = urlparse(value)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port is not None and not 0 < parsed.port < 65536
+        ):
+            return None
+        sensitive = ("token", "password", "passwd", "secret", "auth", "signature", "sig", "key", "credential")
+        if any(
+            any(part in name.casefold() for part in sensitive)
+            for name, _ in parse_qsl(
+                parsed.query + "&" + parsed.fragment, keep_blank_values=True
+            )
+        ):
+            return None
+    except ValueError:
+        return None
+    return value
+
+
+def jira_link_node(label, url):
+    node = {"type": "text", "text": label}
+    safe_url = safe_link_url(url)
+    if safe_url:
+        node["marks"] = [{"type": "link", "attrs": {"href": safe_url}}]
+    return node
 
 
 class CommentTextParser(HTMLParser):
@@ -91,7 +128,9 @@ _JIRA_BLOCK_TAGS = {
     "tr",
     "ul",
 }
-_JIRA_MARKDOWN_EMPHASIS = re.compile(r"\*\*[^*]+\*\*|\*[^*]+\*")
+_JIRA_MARKDOWN_EMPHASIS = re.compile(
+    r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)|\*\*[^*]+\*\*|\*[^*]+\*"
+)
 
 
 def _jira_adf_text_nodes(text, marks):
@@ -107,6 +146,16 @@ def _jira_adf_text_nodes(text, marks):
                 _jira_adf_text_node(text[position:match.start()], marks)
             )
         matched_text = match.group()
+        if match.group(1):
+            node = jira_link_node(match.group(1), match.group(2))
+            if any(mark["type"] == "link" for mark in marks):
+                node.pop("marks", None)
+            node_marks = list(marks) + node.get("marks", [])
+            if node_marks:
+                node["marks"] = node_marks
+            nodes.append(node)
+            position = match.end()
+            continue
         if matched_text.startswith("**"):
             content = matched_text[2:-2]
             mark = {"type": "strong"}
@@ -130,7 +179,7 @@ def _jira_adf_text_node(text, marks):
     return node
 
 
-def _jira_adf_inline_content(children, marks=None):
+def _jira_adf_inline_content(children, marks=None, trim=True):
     marks = list(marks or [])
     content = []
     mark_types = {
@@ -165,15 +214,15 @@ def _jira_adf_inline_content(children, marks=None):
             mark = {"type": mark_type}
             if mark not in child_marks:
                 child_marks.append(mark)
-        elif tag == "a" and child["attrs"].get("href"):
+        elif tag == "a" and safe_link_url(child["attrs"].get("href")):
             child_marks.append(
                 {"type": "link", "attrs": {"href": child["attrs"]["href"]}}
             )
-        content.extend(_jira_adf_inline_content(child["children"], child_marks))
+        content.extend(_jira_adf_inline_content(child["children"], child_marks, trim=False))
 
-    if content and content[0]["type"] == "text":
+    if trim and content and content[0]["type"] == "text":
         content[0]["text"] = content[0]["text"].lstrip()
-    if content and content[-1]["type"] == "text":
+    if trim and content and content[-1]["type"] == "text":
         content[-1]["text"] = content[-1]["text"].rstrip()
     return [node for node in content if node["type"] != "text" or node["text"]]
 
@@ -236,7 +285,7 @@ def _jira_adf_node_blocks(node):
         return [{"type": "blockquote", "content": blocks}] if blocks else []
     if tag == "pre":
         text = "".join(_jira_adf_plain_text(child) for child in children)
-        return [{"type": "codeBlock", "content": [{"type": "text", "text": text}]}]
+        return [{"type": "codeBlock", "content": [{"type": "text", "text": text}]}] if text else []
 
     if tag in {"p", "div"} and not any(
         not isinstance(child, str) and child["tag"] in _JIRA_BLOCK_TAGS
@@ -517,7 +566,7 @@ def get_comment_author(comment):
     )
 
 
-def format_ado_field_value(value):
+def format_ado_field_value(value, max_length=500):
     if value is None:
         text = "(empty)"
     elif isinstance(value, dict):
@@ -528,15 +577,15 @@ def format_ado_field_value(value):
             or json.dumps(value, ensure_ascii=False, sort_keys=True)
         )
     elif isinstance(value, list):
-        text = ", ".join(format_ado_field_value(item) for item in value)
+        text = ", ".join(format_ado_field_value(item, max_length=None) for item in value)
     elif isinstance(value, str):
         text = remove_html_formatting(value)
         text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
     else:
         text = str(value)
 
-    if len(text) > 500:
-        return text[:497] + "..."
+    if max_length is not None and len(text) > max_length:
+        return text[:max_length - 3] + "..."
     return text
 
 

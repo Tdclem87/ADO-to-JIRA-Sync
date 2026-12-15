@@ -922,7 +922,7 @@ class QueueClassificationTests(unittest.TestCase):
             )
         self.assertEqual(result["summary"]["failure_count"], 0)
         post.assert_called_once()
-        body = post.call_args.args[2]
+        body = sync_service.get_jira_comment_text(post.call_args.args[2]["content"])
         self.assertIn("new comment", body)
         self.assertNotIn("old comment", body)
         self.assertEqual(
@@ -1044,7 +1044,15 @@ class QueueClassificationTests(unittest.TestCase):
         jira_comments = [{"id": "jira-old", "body": {"type": "text", "text": "old comment"}}]
 
         def post(_issue, _header, body, *_args, **_kwargs):
-            jira_comments.append({"id": "jira-new", "body": {"type": "text", "text": body}})
+            marker = _args[2]
+            jira_comments.append({
+                "id": "jira-new",
+                "body": {"type": "doc", "content": body["content"] + [
+                    {"type": "paragraph", "content": [
+                        {"type": "text", "text": marker}
+                    ]}
+                ]},
+            })
             return {"id": "jira-new"}, "posted"
 
         with ExitStack() as stack:
@@ -1074,8 +1082,9 @@ class QueueClassificationTests(unittest.TestCase):
         self.assertEqual((first["processed"], first["failed"]), (1, 0))
         self.assertEqual((second["processed"], second["failed"]), (1, 0))
         post_mock.assert_called_once()
-        self.assertIn("new comment", post_mock.call_args.args[2])
-        self.assertNotIn("old comment", post_mock.call_args.args[2])
+        body_text = sync_service.get_jira_comment_text(post_mock.call_args.args[2]["content"])
+        self.assertIn("new comment", body_text)
+        self.assertNotIn("old comment", body_text)
         self.assertEqual(self.ledger.get_synchronized_work_items(self.org, "SUP")[0]["watermark"]["revision"], 3)
 
     def test_controlled_failed_comment_is_retried_without_advancing_watermark(self):

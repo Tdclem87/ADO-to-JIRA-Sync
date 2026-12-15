@@ -3,6 +3,13 @@ import json
 from datetime import datetime, timezone
 from math import floor
 
+from transforms import (
+    ado_html_to_jira_adf_content,
+    format_ado_field_name,
+    format_ado_field_value,
+    jira_link_node,
+)
+
 
 CATEGORY_STATUS = "status_assignment"
 CATEGORY_PRIORITY = "priority_classification"
@@ -332,3 +339,88 @@ def render_group(group, format_timestamp=None):
     lines.append("")
     lines.append(group["marker"])
     return "\n".join(lines)
+
+
+def render_group_adf(group, format_timestamp=None):
+    format_timestamp = format_timestamp or str
+    content = []
+    metadata = [
+        f"ADO work item: {group['work_item_id']}",
+        f"Category: {group['category'].replace('_', ' ').title()}",
+        f"Grouping window: {group['window']}",
+    ]
+
+    def heading(text):
+        content.append({
+            "type": "heading", "attrs": {"level": 4},
+            "content": [{"type": "text", "text": text}],
+        })
+
+    comments = [p for p in group["payloads"] if "CommentText" in p]
+    fields = [p for p in group["payloads"] if "fields" in p]
+    statuses = [p for p in group["payloads"] if "old_state" in p and "state" in p]
+    attachments = [p for p in group["payloads"] if "url" in p and "name" in p]
+
+    if comments:
+        heading("Engineering comments")
+        for comment in comments:
+            author = comment.get("CommentCreatedBy") or "Unknown"
+            timestamp = format_timestamp(comment.get("CommentCreatedDate"))
+            content.append({
+                "type": "paragraph",
+                "content": [
+                    {"type": "text", "text": author, "marks": [{"type": "strong"}]},
+                    {"type": "text", "text": f" · {timestamp}",
+                     "marks": [{"type": "textColor", "attrs": {"color": "#6B778C"}}]},
+                ],
+            })
+            content.extend(ado_html_to_jira_adf_content(
+                comment.get("CommentText") or comment.get("PlainText") or ""
+            ))
+
+    if fields:
+        heading("Updated fields")
+        latest_fields = {}
+        for update in fields:
+            for name, change in (update.get("fields") or {}).items():
+                latest_fields.setdefault(name, {"old_value": change.get("old_value")})
+                latest_fields[name]["new_value"] = change.get("new_value")
+            metadata.append(
+                f"Revision: {update.get('revision')} · Changed by: {update.get('changed_by', 'Unknown')}"
+                f" · Changed: {format_timestamp(update.get('changed_date'))}"
+            )
+        items = []
+        for name, change in latest_fields.items():
+            label = format_ado_field_name(name) + ":"
+            old = format_ado_field_value(change["old_value"], max_length=None)
+            new = format_ado_field_value(change["new_value"], max_length=None)
+            items.append({"type": "listItem", "content": [{
+                "type": "paragraph", "content": [
+                    {"type": "text", "text": label, "marks": [{"type": "strong"}]},
+                    {"type": "text", "text": f" {old} → {new}"},
+                ],
+            }]})
+        if items:
+            content.append({"type": "bulletList", "content": items})
+
+    if statuses:
+        heading("Status changes")
+        for status in statuses:
+            old = format_ado_field_value(status.get("old_state"), max_length=None)
+            new = format_ado_field_value(status.get("state"), max_length=None)
+            content.append({"type": "paragraph", "content": [
+                {"type": "text", "text": f"{old} → {new}"}
+            ]})
+            metadata.append(
+                f"Revision: {status.get('revision')} · Changed by: {status.get('changed_by', 'Unknown')}"
+                f" · Changed: {format_timestamp(status.get('changed_date'))}"
+            )
+
+    if attachments:
+        heading("Attachments")
+        for attachment in attachments:
+            content.append({"type": "paragraph", "content": [
+                jira_link_node(str(attachment.get("name") or "attachment"), attachment.get("url"))
+            ]})
+
+    return {"content": content, "metadata": metadata}

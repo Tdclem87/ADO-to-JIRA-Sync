@@ -51,7 +51,7 @@ python -m unittest discover -s ".\SyncForge\tests"
 - Reads comments and attachments from Azure DevOps work items.
 - Posts each work item's current state, last changed-by identity, and last changed timestamp into a Jira status comment.
 - Posts a separate Jira comment with before-and-after values when non-status fields change in the latest Azure DevOps revision.
-- Converts HTML comment content into readable Jira text.
+- Converts HTML descriptions and engineering comments into Jira-native formatting, preserving paragraphs and lists.
 - Uploads work item attachments and comment-linked screenshots to Jira using ADO's original filenames when available, adding an extension from the response content type when needed.
 - Streams attachment downloads and uploads instead of loading entire files into memory.
 - Reuses one HTTP session per run for connection pooling.
@@ -60,9 +60,27 @@ python -m unittest discover -s ".\SyncForge\tests"
 - Supports multiple Azure DevOps organizations using configurable Jira prefixes.
 - Writes the retrieved comments to `work_item_comments.csv` for review.
 
+Jira descriptions and newly posted comments link back to the ADO work item using
+the recognizable link text `View ADO Work Item <id>`; the destination URL is not
+repeated as visible text. New engineering comments preserve source paragraphs
+and lists, show the author in bold, and display the timestamp as secondary
+metadata. Grouped updates distinguish comments, field changes, status changes,
+and attachments before sync metadata. Formatting changes do not trigger reposts
+or rewrites of existing comments, and synchronization markers are preserved.
+Interactive Windows Terminal, PowerShell hosted in Windows Terminal, and VS Code
+terminals display clickable ticket references. Other terminals and unattended
+runs use plain text. Links open only when activated; SyncForge does not launch a
+browser for them. URLs containing credentials or authentication parameters
+are not made clickable.
+
 ## Versioning
 
-The current version is stored in the repository-root `VERSION` file and is shown in the startup log. Versions follow Semantic Versioning (`MAJOR.MINOR.PATCH`): increase MAJOR for incompatible changes, MINOR for backward-compatible features, and PATCH for backward-compatible fixes. Add user-visible changes to `CHANGELOG.md` under the matching version before releasing it.
+The current version is **1.6.0**, stored in the repository-root `VERSION` file
+and shown in the startup log. Versions follow Semantic Versioning
+(`MAJOR.MINOR.PATCH`): increase MAJOR for incompatible changes, MINOR for
+backward-compatible features, and PATCH for backward-compatible fixes. Add
+user-visible changes to `CHANGELOG.md` under the matching version before
+releasing it.
 
 ## First-time setup
 
@@ -448,7 +466,7 @@ The application does not use ticket title similarity as evidence. It reuses exac
 
 If Jira creates a ticket but the SQLite mapping update fails, a durable creation claim is retained. Reprocessing the ADO item checks that claim and the Jira label/URL before any new creation attempt.
 
-Generated Jira comments use clear headings that lead with the useful state or field changes. Field updates use bold field names in an "Updated fields" bullet list, while work item, revision, changed-by, and changed-date details appear in a separate muted-gray metadata line. ADO comment bodies are displayed first, with created-by and created-date metadata also displayed in muted gray. The sync-reference footer remains muted and supports retry reconciliation; older comments with bracketed markers are still recognized.
+Generated Jira comments use context-specific headings that lead with the useful state or field changes. Field updates use bold field names in an "Updated fields" bullet list, while work item, revision, changed-by, and changed-date details appear in a separate muted-gray metadata line. Engineering comment bodies retain their source paragraphs and lists, with the author in bold and timestamp in muted gray. The sync-reference footer remains muted and supports retry reconciliation; older comments with bracketed markers are still recognized. Grouped updates put engineering comments, field changes, status changes, and attachments before their technical metadata.
 
 Non-status field update comments include the Azure DevOps field names, previous and new values, revision, and editor. HTML field values such as descriptions are converted to readable plain text, and formatting-only changes that render identically are omitted. State and audit-only fields are omitted because status comments already cover state changes. The initial work item creation revision is not treated as a field update. The first sync checks the latest revision; later runs process new revisions incrementally and retry any revision left pending by a prior failure.
 

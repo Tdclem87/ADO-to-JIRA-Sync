@@ -24,7 +24,10 @@ import sync_service
 import update_grouper
 from network import call_with_retry
 from sync_ledger import SyncLedger
-from transforms import get_attachment_filename, jira_comment_matching_text
+from transforms import (
+    ado_html_to_jira_adf_content, get_attachment_filename, get_jira_comment_text,
+    jira_comment_matching_text, safe_link_url,
+)
 
 
 class QueueMonitorTests(unittest.TestCase):
@@ -1532,6 +1535,14 @@ class ConfigurationSetupTests(unittest.TestCase):
         self.assertIn("Deposit Amount (USD)", preview)
         self.assertIn("Release Impact", preview)
         self.assertIn("High", preview)
+        description_text = get_jira_comment_text(description["content"][2:])
+        for expected in (
+            "Scope:", "details", "Please see attachment for further details",
+            "Finance Reports", "Remove USD-related columns",
+            "Deposit Financial Summary", "Given", "Deposit Amount (USD)",
+            "Release Impact", "High",
+        ):
+            self.assertIn(expected, description_text)
         paragraphs = [
             block
             for block in description["content"]
@@ -2356,6 +2367,170 @@ class JiraCreateMetadataTests(unittest.TestCase):
             session.get.side_effect = [first, first]
             with self.assertRaisesRegex(RuntimeError, "repeated"):
                 jira_client.get_jira_issue_create_field_metadata("ONSD", "10", "token")
+
+
+class PresentationTests(unittest.TestCase):
+    def post_comment(self, header, body, marker="[SYNCFORGE_GROUP:123]", links=None,
+                     display_title=None):
+        response = Mock(status_code=201)
+        response.json.return_value = {"id": "jira-1"}
+        runtime_config = Mock(jira_base_url="https://jira.example", jira_email="test@example.invalid")
+        with patch.object(jira_client.RUNTIME, "config", runtime_config), \
+             patch.object(jira_client.RUNTIME, "session") as session:
+            session.post.return_value = response
+            jira_client.add_jira_comment(
+                "ONSD-1787", header, body, links or [], "fake-token",
+                sync_marker=marker,
+                source_url="https://dev.azure.com/org/_workitems/edit/207787",
+                display_title=display_title,
+            )
+            return session.post.call_args.kwargs["json"]["body"]
+
+    def test_description_links_are_native_validated_and_exact(self):
+        runtime_config = Mock(ado_configs={
+            "ONSD": {"organization_url": "https://dev.azure.com/org"}
+        })
+        with patch.object(sync_service.RUNTIME, "config", runtime_config):
+            doc, _ = sync_service._build_jira_issue_description("ONSD", 207787, {
+                "System.Description": (
+                    '<p>See <a href="https://example.invalid/a?view=1&amp;x=2">details</a> '
+                    'and <a href="https://example.invalid/?access_token=secret">unsafe</a>. '
+                    '[Reference](https://example.invalid/reference)</p>'
+                ),
+            })
+        source = doc["content"][0]["content"][0]
+        self.assertEqual(source["text"], "View ADO Work Item 207787")
+        self.assertEqual(source["marks"][0]["attrs"]["href"],
+                         "https://dev.azure.com/org/_workitems/edit/207787")
+        self.assertEqual(
+            "".join(node["text"] for node in doc["content"][0]["content"]),
+            "View ADO Work Item 207787",
+        )
+        self.assertEqual(json.dumps(doc).count(
+            "https://dev.azure.com/org/_workitems/edit/207787"
+        ), 1)
+        description_text = get_jira_comment_text(doc["content"][2:])
+        for expected in ("See details", "unsafe", "Reference"):
+            self.assertIn(expected, description_text)
+        rendered = json.dumps(doc, ensure_ascii=False)
+        self.assertIn("https://example.invalid/a?view=1&x=2", rendered)
+        self.assertIn("https://example.invalid/reference", rendered)
+        self.assertNotIn("[Reference](", rendered)
+        self.assertNotIn("access_token", rendered)
+        self.assertNotIn("<a ", rendered)
+        for unsafe in ("javascript:alert(1)", "https://user:pass@example.invalid/",
+                       "https://example.invalid/?sig=secret", "https://example.invalid/%1b"):
+            self.assertIsNone(safe_link_url(unsafe))
+
+    def test_engineering_comment_keeps_html_structure_and_author(self):
+        body = {"content": ado_html_to_jira_adf_content(
+            "<p>First &amp; second <strong>important</strong> text.</p>"
+            "<ul><li>α &amp; β</li><li>Last</li></ul><p>Unclosed <em>note"
+        )}
+        doc = self.post_comment(
+            "Azure DevOps comment\nCreated by: Engineer\nCreated: 2026-01-01",
+            body,
+            display_title="Engineering comment",
+        )
+        self.assertEqual(doc["content"][0]["type"], "heading")
+        self.assertEqual(get_jira_comment_text(doc["content"][0]), "Engineering comment")
+        self.assertEqual(doc["content"][1]["content"][0]["text"], "Engineer")
+        self.assertEqual(doc["content"][1]["content"][0]["marks"], [{"type": "strong"}])
+        self.assertIn("2026-01-01", doc["content"][1]["content"][1]["text"])
+        self.assertEqual(doc["content"][1]["content"][1]["marks"][0]["type"], "textColor")
+        self.assertEqual(get_jira_comment_text(doc["content"][2]),
+                         "First & second important text.")
+        self.assertEqual(doc["content"][3]["type"], "bulletList")
+        self.assertIn("α & β", get_jira_comment_text(doc))
+        self.assertIn("Unclosed note", get_jira_comment_text(doc))
+        self.assertNotIn("<em>", json.dumps(doc))
+        self.assertEqual(get_jira_comment_text(doc).count("SYNCFORGE_GROUP:123"), 1)
+
+    def test_grouped_changes_have_hierarchy_metadata_and_one_marker(self):
+        group = {
+            "work_item_id": 207787, "category": "work_item_updates",
+            "window": "immediate",
+            "payloads": [
+                {"CommentCreatedBy": "Engineer", "CommentCreatedDate": "today",
+                 "CommentText": "<p>Exact &amp; text</p><ul><li>Item</li></ul>"},
+                {"revision": 8, "changed_by": "Analyst", "changed_date": "today",
+                 "fields": {"Microsoft.VSTS.Scheduling.BacklogPriority":
+                            {"old_value": 1997509986.0, "new_value": 1998640966.0}}},
+                {"revision": 9, "changed_by": "Analyst", "changed_date": "today",
+                 "old_state": "New", "state": "Ready"},
+                {"name": "diagram", "url": "https://example.invalid/diagram"},
+            ],
+        }
+        rendered = update_grouper.render_group_adf(group, format_timestamp=str)
+        doc = self.post_comment(
+            "Azure DevOps grouped update", rendered,
+            display_title="Grouped Azure DevOps update",
+        )
+        text = get_jira_comment_text(doc)
+        self.assertEqual(get_jira_comment_text(doc["content"][0]),
+                         "Grouped Azure DevOps update")
+        self.assertLess(text.index("Engineering comments"), text.index("Grouping window"))
+        self.assertLess(text.index("Updated fields"), text.index("Grouping window"))
+        self.assertIn("Exact & text", text)
+        self.assertIn("Status changes", text)
+        self.assertIn("Attachments", text)
+        bullet = next(block for block in doc["content"] if block["type"] == "bulletList"
+                      and "Backlog Priority" in get_jira_comment_text(block))
+        nodes = bullet["content"][0]["content"][0]["content"]
+        self.assertEqual(nodes[0]["text"], "Backlog Priority:")
+        self.assertEqual(nodes[0]["marks"], [{"type": "strong"}])
+        self.assertNotIn("marks", nodes[1])
+        self.assertEqual(nodes[1]["text"], " 1997509986.0 → 1998640966.0")
+        self.assertEqual(text.count("SYNCFORGE_GROUP:123"), 1)
+        metadata = next(block for block in doc["content"] if "Grouping window" in get_jira_comment_text(block))
+        self.assertEqual(metadata["content"][0]["marks"][0]["type"], "textColor")
+        self.assertTrue(any(
+            node.get("marks", [{}])[0].get("type") == "link"
+            for block in doc["content"] for node in block.get("content", [])
+            if node.get("type") == "text"
+        ))
+
+    def test_empty_and_long_content_and_attachment_without_marker(self):
+        self.assertEqual(ado_html_to_jira_adf_content(""), [])
+        self.assertEqual(ado_html_to_jira_adf_content("<pre></pre>"), [])
+        text = "é & " * 10000
+        self.assertEqual(get_jira_comment_text(ado_html_to_jira_adf_content(text)), text.strip())
+        doc = self.post_comment("Title", "", marker=None, links=[
+            {"filename": "image.png", "url": "https://example.invalid/image.png"},
+        ])
+        self.assertIn("image.png", get_jira_comment_text(doc))
+        image = next(block for block in doc["content"] if get_jira_comment_text(block) == "image.png")
+        self.assertEqual(image["content"][0]["marks"][0]["attrs"]["href"],
+                         "https://example.invalid/image.png")
+
+    def test_terminal_links_are_interactive_only_and_not_logged(self):
+        output = io.StringIO()
+        output.isatty = lambda: True
+        url = "https://jira.example/browse/ONSD-1787"
+        with patch.dict(os.environ, {"WT_SESSION": "test"}, clear=True), \
+             patch.object(config.RUNTIME, "run_state", {"unattended_mode": False}), \
+             patch.object(config.sys, "stdout", output), \
+             patch.object(config.RUNTIME, "config", Mock(jira_base_url="https://jira.example")):
+            link = config.terminal_link("ONSD-1787", url)
+            self.assertEqual(link, f"\033]8;;{url}\033\\ONSD-1787\033]8;;\033\\")
+            self.assertEqual(sync_service._terminal_jira("ONSD-1787"), link)
+            self.assertEqual(sync_service._terminal_jira("ONSD-1787", unattended=True),
+                             "ONSD-1787")
+            with self.assertLogs(sync_service.LOGGER, level="INFO") as logs:
+                sync_service.LOGGER.info("Jira issue %s", "ONSD-1787")
+                print(link)
+            self.assertNotIn("\033", "".join(logs.output))
+            self.assertEqual(config.terminal_link("ONSD-1787", url, unattended=True),
+                             "ONSD-1787")
+            config.RUNTIME.run_state["unattended_mode"] = True
+            self.assertEqual(config.terminal_link("ONSD-1787", url), "ONSD-1787")
+        with patch.dict(os.environ, {"TERM_PROGRAM": "vscode"}, clear=True), \
+             patch.object(config.RUNTIME, "run_state", {}):
+            self.assertIn("\033]8;", config.terminal_link("ONSD-1787", url, output))
+            self.assertEqual(config.terminal_link("key", "https://user:secret@jira.example/", output), "key")
+            self.assertEqual(config.terminal_link("key", url, io.StringIO()), "key")
+        with patch.dict(os.environ, {}, clear=True), patch.object(config.RUNTIME, "run_state", {}):
+            self.assertEqual(config.terminal_link("key", url, output), "key")
 
 
 class GroupedReconciliationTests(unittest.TestCase):
@@ -3198,13 +3373,13 @@ class SyncLedgerTests(unittest.TestCase):
         body = sync_service._format_field_update_body(update)
         self.assertIn("Updated fields:", body)
         self.assertNotIn("Changed by:", body)
-        self.assertIn("Acceptance Criteria: old -> new", body)
-        self.assertIn("Root Cause: (empty) -> Data issue", body)
+        self.assertIn("Acceptance Criteria: old → new", body)
+        self.assertIn("Root Cause: (empty) → Data issue", body)
         self.assertIn(
-            "Root Cause Description: Previous explanation -> Updated explanation",
+            "Root Cause Description: Previous explanation → Updated explanation",
             body,
         )
-        self.assertIn("Priority: 3 -> 2", body)
+        self.assertIn("Priority: 3 → 2", body)
 
     def test_state_change_is_taken_from_revision_with_its_author(self):
         mock_response = Mock()
