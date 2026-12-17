@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -996,7 +997,7 @@ class SyncLedger:
         )
         controlled_write = next(
             (
-                decision["details"]
+                deepcopy(decision["details"])
                 for decision in reversed(decisions)
                 if decision["event_type"] == "controlled_write"
             ),
@@ -1032,6 +1033,12 @@ class SyncLedger:
             )
             if final_run is not None:
                 controlled_write["final_status"] = final_run["decision"]
+                if (
+                    controlled_write["status"] in {"started", "processing"}
+                    and final_run["decision"] in {"failed", "interrupted"}
+                ):
+                    controlled_write["status"] = final_run["decision"]
+                    controlled_write["partial_results_may_be_incomplete"] = True
             else:
                 controlled_write["final_status"] = controlled_write["status"]
 

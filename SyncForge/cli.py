@@ -296,28 +296,35 @@ def main(argv=None):
         )
         print("\nRun interrupted.", file=sys.stderr)
         exit_code = 130
-    except Exception as error:
-        details = [str(error)]
-        RUNTIME.ledger.record_decision(
-            run_id=RUNTIME.run_id,
-            jira_issue_key="FAILED",
-            event_type="run",
-            decision="failed",
-            details={
-                "error": str(error),
-                "failure_details": details,
-                "started_at": started_at,
-                "completed_at": datetime.now(timezone.utc).isoformat(),
-            },
-        )
-        update_run_state(
-            "failed",
-            error=str(error),
-            completed_at=datetime.now(timezone.utc).isoformat(),
-            failure_details=details,
-        )
+    except BaseException as error:
+        message = str(error) or type(error).__name__
+        details = [message]
+        try:
+            RUNTIME.ledger.record_decision(
+                run_id=RUNTIME.run_id,
+                jira_issue_key="FAILED",
+                event_type="run",
+                decision="failed",
+                details={
+                    "error": message,
+                    "failure_details": details,
+                    "started_at": started_at,
+                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+        except (OSError, sqlite3.Error):
+            RUNTIME.logger.exception("Could not record the failed run in the ledger.")
+        try:
+            update_run_state(
+                "failed",
+                error=message,
+                completed_at=datetime.now(timezone.utc).isoformat(),
+                failure_details=details,
+            )
+        except OSError:
+            RUNTIME.logger.exception("Could not update the failed run state.")
         category = "Unrecoverable application exception"
-        lower_error = str(error).casefold()
+        lower_error = message.casefold()
         if "authentication" in lower_error or "unauthorized" in lower_error:
             category = "Authentication failure"
         elif "discovery" in lower_error or "incomplete" in lower_error:
@@ -327,6 +334,8 @@ def main(argv=None):
         _notify_run_failure(category, details)
         RUNTIME.logger.exception("Unattended or CLI run failed: %s", error)
         print(f"Error: {error}", file=sys.stderr)
+        if not isinstance(error, Exception):
+            raise
         exit_code = 1
     finally:
         if lock is not None:

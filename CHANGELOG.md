@@ -20,6 +20,10 @@ Notable user-visible changes are recorded here for each release.
 
 ### Fixed
 
+- Guard-aborted runs now record a terminal failure, preserve partial audit
+  results, and send configured failure notifications before the abort propagates.
+- Controlled-write audits flag potentially incomplete partial results after an
+  in-progress run fails or is interrupted.
 - Grouped-comment previews and reconciliation exclude attachment-only groups,
   matching the live posting behavior.
 - Comment image links accept validated ADO attachment URL variants and preserve

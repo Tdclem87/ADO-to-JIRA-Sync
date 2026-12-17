@@ -418,6 +418,78 @@ class PowerAutomateNotificationTests(unittest.TestCase):
         self.assertEqual(payload["affected_work_items"], [])
         self.assertEqual(payload["jira_issues"], [])
 
+    def test_guard_abort_finalizes_run_and_notifies_without_losing_partial_history(self):
+        import cli
+        import config
+        from models import RUNTIME
+
+        class GuardAbort(BaseException):
+            pass
+
+        for partial in (False, True):
+            root = self.root / str(partial)
+            root.mkdir()
+            output = root / "incoming"
+            output.mkdir()
+            runtime_config = Mock(
+                notifications={**self.config, "file": {"output_directory": str(output)}},
+                config_path=root / "config.json",
+                unattended={"allow_jira_writes": False},
+            )
+            audit_dir = root / "audit"
+            state_path = root / "state.json"
+            database_path = root / "ledger.sqlite3"
+
+            def abort_monitor(**_kwargs):
+                RUNTIME.ledger.record_decision(
+                    run_id=self.run_id, jira_issue_key="UNATTENDED",
+                    event_type="controlled_write", decision="started",
+                    details={
+                        "status": "started", "issues_created": [],
+                        "comments_posted_or_reconciled": 0, "attachments_uploaded": 0,
+                    },
+                )
+                if partial:
+                    RUNTIME.ledger.complete_grouped_comment(
+                        "https://example.invalid/org", "SUP", 101, "SUP-101",
+                        "[SYNCFORGE_GROUP:test]", "engineering_comments", "immediate",
+                        "posted", target_id="123", run_id=self.run_id,
+                    )
+                raise GuardAbort("Safety guard stopped the run")
+
+            with self.subTest(partial=partial), ExitStack() as stack:
+                stack.enter_context(patch.object(RUNTIME, "config", runtime_config))
+                stack.enter_context(patch.object(RUNTIME, "run_id", self.run_id))
+                stack.enter_context(patch.object(RUNTIME, "run_state", {}))
+                stack.enter_context(patch.object(RUNTIME, "session", Mock()))
+                stack.enter_context(patch.object(RUNTIME, "ledger", None))
+                stack.enter_context(patch.object(config, "STATE_PATH", state_path))
+                stack.enter_context(patch.object(cli, "LEDGER_PATH", database_path))
+                stack.enter_context(patch.object(cli, "AUDIT_DIR", audit_dir))
+                stack.enter_context(patch.object(cli, "load_configuration"))
+                stack.enter_context(patch.object(cli, "configure_logging"))
+                lock = stack.enter_context(patch.object(cli, "ExecutionLock"))
+                stack.enter_context(patch.object(cli, "run_unattended_monitor", side_effect=abort_monitor))
+                stack.enter_context(redirect_stdout(StringIO()))
+                stack.enter_context(redirect_stderr(StringIO()))
+                with self.assertRaisesRegex(GuardAbort, "Safety guard"):
+                    cli.main(["--automated"])
+                lock.return_value.release.assert_called_once()
+
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            audit = json.loads((audit_dir / f"sync-{self.run_id}.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["status"], "failed")
+            self.assertTrue(state["completed_at"])
+            self.assertEqual(audit["controlled_write"]["status"], "failed")
+            self.assertEqual(audit["controlled_write"]["final_status"], "failed")
+            self.assertTrue(audit["controlled_write"]["partial_results_may_be_incomplete"])
+            results = audit["controlled_write"]["grouped_comment_results"]
+            self.assertEqual([result["target_id"] for result in results], ["123"] if partial else [])
+            self.assertEqual(audit["decisions"][0]["details"]["status"], "started")
+            self.assertEqual(audit["decisions"][-1]["decision"], "failed")
+            notification = json.loads(next(output.iterdir()).read_text(encoding="utf-8"))
+            self.assertEqual(notification["status"], "failed")
+
     def test_notification_database_failure_does_not_mask_run_failure(self):
         import cli
         runtime = Mock(config=Mock(notifications=self.config, config_path=self.config_path),
@@ -426,6 +498,64 @@ class PowerAutomateNotificationTests(unittest.TestCase):
                 patch.object(cli, "send_failure_notification", side_effect=sqlite3.OperationalError("locked")):
             cli._notify_run_failure("Incomplete discovery", ["failed"])
         runtime.logger.error.assert_called_once()
+
+    def test_guard_abort_updates_state_when_failure_cannot_be_recorded(self):
+        import cli
+
+        class GuardAbort(BaseException):
+            pass
+
+        runtime = Mock(
+            config=Mock(notifications=self.config, config_path=self.config_path,
+                        unattended={"allow_jira_writes": False}),
+            run_id=self.run_id, run_state={}, session=Mock(),
+        )
+        ledger = Mock()
+        ledger.record_decision.side_effect = sqlite3.OperationalError("locked")
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(cli, "RUNTIME", runtime))
+            stack.enter_context(patch.object(cli, "load_configuration"))
+            stack.enter_context(patch.object(cli, "configure_logging"))
+            stack.enter_context(patch.object(cli, "SyncLedger", return_value=ledger))
+            stack.enter_context(patch.object(cli, "ExecutionLock"))
+            state = stack.enter_context(patch.object(cli, "update_run_state"))
+            notify = stack.enter_context(patch.object(cli, "_notify_run_failure"))
+            stack.enter_context(patch.object(cli, "run_unattended_monitor", side_effect=GuardAbort("guard")))
+            stack.enter_context(redirect_stderr(StringIO()))
+            with self.assertRaisesRegex(GuardAbort, "guard"):
+                cli.main(["--automated"])
+        self.assertEqual(state.call_args.args[0], "failed")
+        notify.assert_called_once()
+        ledger.export_run.assert_called_once_with(self.run_id)
+        ledger.close.assert_called_once()
+
+    def test_guard_abort_notifies_when_state_cannot_be_written(self):
+        import cli
+
+        class GuardAbort(BaseException):
+            pass
+
+        runtime = Mock(
+            config=Mock(notifications=self.config, config_path=self.config_path,
+                        unattended={"allow_jira_writes": False}),
+            run_id=self.run_id, run_state={}, session=Mock(),
+        )
+        ledger = Mock()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(cli, "RUNTIME", runtime))
+            stack.enter_context(patch.object(cli, "load_configuration"))
+            stack.enter_context(patch.object(cli, "configure_logging"))
+            stack.enter_context(patch.object(cli, "SyncLedger", return_value=ledger))
+            stack.enter_context(patch.object(cli, "ExecutionLock"))
+            stack.enter_context(patch.object(cli, "update_run_state", side_effect=[None, OSError("denied")]))
+            notify = stack.enter_context(patch.object(cli, "_notify_run_failure"))
+            stack.enter_context(patch.object(cli, "run_unattended_monitor", side_effect=GuardAbort("guard")))
+            stack.enter_context(redirect_stderr(StringIO()))
+            with self.assertRaisesRegex(GuardAbort, "guard"):
+                cli.main(["--automated"])
+        self.assertEqual(ledger.record_decision.call_args.kwargs["decision"], "failed")
+        notify.assert_called_once()
+        ledger.export_run.assert_called_once_with(self.run_id)
 
 
 if __name__ == "__main__":

@@ -458,6 +458,22 @@ class QueueClassificationTests(unittest.TestCase):
         self.assertEqual(controlled["final_status"], "completed_with_errors")
         self.assertEqual(controlled["failed_operations"][0]["work_item_id"], 101)
 
+    def test_interrupted_audit_finalizes_without_rewriting_controlled_history(self):
+        run_id = "interrupted-run"
+        self.ledger.record_decision(
+            run_id=run_id, jira_issue_key="UNATTENDED", event_type="controlled_write",
+            decision="processing", details={"status": "processing", "issues_created": []},
+        )
+        self.ledger.record_decision(
+            run_id=run_id, jira_issue_key="INTERRUPTED", event_type="run",
+            decision="interrupted", details={"reason": "Keyboard interrupt"},
+        )
+        audit = json.loads(self.ledger.export_run(run_id).read_text(encoding="utf-8"))
+        self.assertEqual(audit["controlled_write"]["status"], "interrupted")
+        self.assertEqual(audit["controlled_write"]["final_status"], "interrupted")
+        self.assertTrue(audit["controlled_write"]["partial_results_may_be_incomplete"])
+        self.assertEqual(audit["decisions"][0]["details"]["status"], "processing")
+
     def test_created_issue_remains_in_audit_when_mapping_save_fails(self):
         discovery = self.discover({101: self.item(101, tags="i3v")})
         unattended = self.unattended(101)
