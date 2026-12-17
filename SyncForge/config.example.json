@@ -2,6 +2,7 @@
   "ado_configs": {
     "ORG1": {
       "organization_url": "https://dev.azure.com/your-organization-1",
+      "sync_description_images": false,
       "jira_issue_type_mappings": {},
       "jira_create_field_defaults": {}
     },
@@ -71,5 +72,21 @@
       "allowlist": []
     },
     "lock_stale_seconds": 86400
+  },
+  "notifications": {
+    "enabled": false,
+    "provider": "microsoft365_smtp",
+    "recipient": "tclements@i3verticals.com",
+    "sender": "tclements@i3verticals.com",
+    "smtp": {
+      "host": "smtp.office365.com",
+      "port": 587,
+      "starttls": true,
+      "authentication": "oauth2"
+    },
+    "file": {
+      "output_directory": ""
+    },
+    "failure_only": true
   }
 }

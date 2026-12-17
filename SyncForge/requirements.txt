@@ -2,3 +2,5 @@ requests
 azure-devops
 msrest
 requests-toolbelt
+msal
+Pillow

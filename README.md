@@ -35,6 +35,7 @@ Keep the local working script and local config file off Git. The public repo sho
 - Jira Cloud access
 - One Jira API token
 - One Azure DevOps PAT per configured organization prefix
+- Optional Power Automate file or Microsoft 365 SMTP failure notifications
 
 ## Install
 
@@ -54,6 +55,7 @@ python -m unittest discover -s ".\SyncForge\tests"
 - Converts HTML descriptions and engineering comments into Jira-native formatting, preserving paragraphs and lists.
 - Uploads work item attachments and comment-linked screenshots to Jira using ADO's original filenames when available, adding an extension from the response content type when needed.
 - Streams attachment downloads and uploads instead of loading entire files into memory.
+- Optionally transfers supported ADO description images as Jira attachments after approval.
 - Reuses one HTTP session per run for connection pooling.
 - Stores a clickable Jira link when an attachment exceeds the configured size limit.
 - Uses sync markers and ledger records to reconcile existing posts, reimports ADO comments still present in ADO but missing from Jira, and checks recorded Jira IDs to restore deleted status/field comments. Attachment uploads are tracked by ADO source URL.
@@ -64,8 +66,8 @@ Jira descriptions and newly posted comments link back to the ADO work item using
 the recognizable link text `View ADO Work Item <id>`; the destination URL is not
 repeated as visible text. New engineering comments preserve source paragraphs
 and lists, show the author in bold, and display the timestamp as secondary
-metadata. Grouped updates distinguish comments, field changes, status changes,
-and attachments before sync metadata. Formatting changes do not trigger reposts
+metadata. Grouped comments distinguish comments, field changes, and status
+changes before sync metadata. Formatting changes do not trigger reposts
 or rewrites of existing comments, and synchronization markers are preserved.
 Interactive Windows Terminal, PowerShell hosted in Windows Terminal, and VS Code
 terminals display clickable ticket references. Other terminals and unattended
@@ -73,10 +75,169 @@ runs use plain text. Links open only when activated; SyncForge does not launch a
 browser for them. URLs containing credentials or authentication parameters
 are not made clickable.
 
+## Power Automate failure notifications
+
+Notifications are disabled by default. To use Power Automate instead of SMTP,
+set the following in a local configuration file, replacing the example with an
+existing absolute path to the OneDrive-synchronized folder watched by the flow:
+
+```json
+"notifications": {
+  "enabled": true,
+  "provider": "power_automate_file",
+  "file": { "output_directory": "C:\\Path\\To\\OneDrive\\SyncForgeAlerts" },
+  "failure_only": true
+}
+```
+
+Successful runs, including successful previews, and ordinary `REVIEW_REQUIRED`
+candidates do not generate alerts. Failed previews can generate alerts. This
+provider does not use SMTP. The process must be able to write to the output
+folder, its parent (for temporary staging), and the configuration file's
+directory (for a local notification outbox). Use a dedicated watched folder;
+do not watch its parent recursively. Temporary files are written and flushed in
+the parent, then published atomically without overwriting an existing file.
+The parent and output folder must be on the same filesystem. The local outbox
+is `notification_file_outbox.sqlite3` beside the selected configuration file;
+keep it private and retain it to prevent duplicate alerts, even if the flow
+moves or deletes the published JSON. Do not put it in Git or reset it to retry.
+
+Point the existing OneDrive for Business **When a file is created** trigger at
+the output folder. Pass **Get file content** to **Parse JSON**, using this schema:
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "schema_version": { "type": "string" },
+    "run_id": { "type": "string" },
+    "timestamp": { "type": "string" },
+    "status": { "type": "string" },
+    "failure_category": { "type": "string" },
+    "summary": { "type": "string" },
+    "affected_work_items": { "type": "array", "items": { "type": "string" } },
+    "jira_issues": { "type": "array", "items": { "type": "string" } },
+    "recommended_action": { "type": "string" },
+    "audit_path": { "type": "string" }
+  },
+  "required": [
+    "schema_version", "run_id", "timestamp", "status", "failure_category",
+    "summary", "affected_work_items", "jira_issues", "recommended_action",
+    "audit_path"
+  ],
+  "additionalProperties": false
+}
+```
+
+All fields are present. Unavailable identifiers default to empty arrays and an
+unavailable audit path to an empty string. Identifiers are included only when
+available in run state and valid; the arrays are not a complete audit. A
+nonempty `audit_path` is relative to the installed `SyncForge` application
+directory, not the OneDrive folder, and is not itself uploaded. Failure
+descriptions are selected from fixed safe summaries instead of raw exception
+messages. Example, using synthetic data:
+
+```json
+{
+  "schema_version": "1.0",
+  "run_id": "0123456789abcdef0123456789abcdef",
+  "timestamp": "2026-12-16T12:00:00+00:00",
+  "status": "failed",
+  "failure_category": "Incomplete discovery",
+  "summary": "Queue discovery did not complete; review the audit and activity log.",
+  "affected_work_items": ["208108"],
+  "jira_issues": ["PROJ-123"],
+  "recommended_action": "Review the activity log and audit file, correct the failing prerequisite, and rerun only after confirming no duplicate Jira writes occurred.",
+  "audit_path": ""
+}
+```
+
+The local notification outcome is logged separately from the sync outcome.
+Publishing a file does not confirm OneDrive synchronization, flow execution, or
+email delivery. Verify those separately with an explicitly approved controlled
+test; no live flow or email test is performed automatically. The OneDrive
+connector's file-created trigger may miss events during high change volumes;
+monitor the folder and flow and make the flow idempotent by `run_id`. If
+configuration fails before notifications are loaded, it cannot generate an
+alert. Audit and activity logs may contain more sensitive details than the alert.
+
+If staging fails before publication, correct the folder or permissions and retry
+only the stored notification (using the same `--config` if applicable):
+
+```powershell
+python .\SyncForge\syncforge.py --retry-file-notification <run_id>
+```
+
+This command does not run synchronization or connect to ADO/Jira. It retries
+only a known pre-publication failure. A `published` or `duplicate_suppressed`
+result succeeds. An `uncertain` or `conflict` result requires manual review of
+the destination, OneDrive and flow history; a file may already have been
+consumed, so it is not automatically recreated. Do not delete the outbox or
+rerun synchronization merely to resend an alert. If the outbox itself could not
+be written, there may be no stored alert to retry.
+
+## Microsoft 365 SMTP failure notifications
+
+SyncForge can send one failure-only email per run through Microsoft 365 SMTP.
+Successful runs, zero-candidate runs, and ordinary manual-review candidates
+remain silent.
+
+The example configuration is:
+
+```json
+"notifications": {
+  "enabled": false,
+  "provider": "microsoft365_smtp",
+  "recipient": "tclements@i3verticals.com",
+  "sender": "tclements@i3verticals.com",
+  "smtp": {
+    "host": "smtp.office365.com",
+    "port": 587,
+    "starttls": true,
+    "authentication": "oauth2"
+  },
+  "failure_only": true
+}
+```
+
+Microsoft 365 SMTP AUTH must be authorized for the tenant and mailbox. Configure
+the OAuth application using the existing organization's Microsoft Entra process.
+Do not store passwords or access tokens in `config.json` or Git.
+
+Optional environment variables:
+
+- `MS365_TENANT_ID` - Microsoft Entra tenant ID
+- `MS365_SMTP_CLIENT_ID` - registered OAuth application/client ID
+- `MS365_SMTP_CLIENT_SECRET` - confidential-client secret, only when approved
+- `MS365_SMTP_TOKEN_CACHE` - optional local token-cache path
+
+Run the safe connectivity diagnostic; it does not send email or transmit
+credentials:
+
+```powershell
+python .\SyncForge\syncforge.py --smtp-diagnostic
+```
+
+After OAuth authorization and tenant SMTP AUTH permission are verified, perform
+one explicit controlled test:
+
+```powershell
+python .\SyncForge\syncforge.py --smtp-test-email
+```
+
+The test workflow only permits the configured test recipient
+`tclements@i3verticals.com`. It does not enable recurring notifications.
+SMTP acceptance is reported separately from confirmed mailbox receipt.
+
+If administrator consent, application registration, SMTP AUTH, conditional
+access, or mailbox policy is unavailable, leave notifications disabled and use
+the approved organizational fallback. Do not bypass policy or retry blocked
+authentication repeatedly.
+
 ## Versioning
 
-The current version is **1.6.0**, stored in the repository-root `VERSION` file
-and shown in the startup log. Versions follow Semantic Versioning
+The current development version is **1.7.0** (unreleased), stored in the
+repository-root `VERSION` file and shown in the startup log. Versions follow Semantic Versioning
 (`MAJOR.MINOR.PATCH`): increase MAJOR for incompatible changes, MINOR for
 backward-compatible features, and PATCH for backward-compatible fixes. Add
 user-visible changes to `CHANGELOG.md` under the matching version before
@@ -124,6 +285,36 @@ The optional `max_attachment_size_mb` setting controls the upload limit. It defa
 Attachment size preflight first uses a HEAD request. If ADO rejects HEAD with 401/403 or does not support it, the application retries with a small streamed range GET and reads `Content-Range` or `Content-Length` when available. If both methods are blocked or omit size information, the app reports the size as unknown and continues to the normal upload step. The upload itself downloads the attachment in streamed chunks and enforces `max_attachment_size_mb` independently, so a successful download can still be uploaded or linked without relying on the preflight warning.
 
 The organization prefix is used to build the expected environment variable name for that PAT.
+
+### ADO description images
+
+Description-image transfer is disabled by default. To opt in for an ADO
+organization, add `"sync_description_images": true` to that organization's
+configuration. Preview a sync first and explicitly approve the subsequent Jira
+write. Normal unattended-write and allowlist safeguards still apply.
+
+Only HTTPS ADO attachment URLs within the configured organization are
+downloaded. PNG, JPEG, GIF, and WebP images are decoded and validated; external
+URLs, data URLs, redirects, unsupported formats, and images exceeding 25 million
+pixels are not transferred. Existing attachment size limits still apply.
+Newly created Jira descriptions retain image positions as numbered, clickable
+**ADO source** links. These links require the reader to have ADO access; they
+are not inline images or Jira attachment links. With transfer enabled, supported
+images are also added as Jira attachments. Existing Jira descriptions are not
+edited automatically.
+
+Uploads are recorded in the synchronization ledger. An interrupted or uncertain
+upload is not retried automatically: inspect the Jira issue's attachments and
+the audit/ledger with an administrator before deciding how to recover. Do not
+reset the ledger. An uploaded file may share a filename with a different image;
+filenames alone are not proof that the files match.
+
+After an approved upload, or in a later preview, SyncForge prints ordered Jira
+attachment links only when the ledger mapping agrees with the upload response or
+an attachment returned for the issue. For an existing issue, review the original
+description and insert these links at the appropriate positions manually;
+SyncForge does not overwrite the description. A normal sync can make other Jira
+changes, so preview those changes and obtain approval before proceeding.
 
 Example:
 
@@ -444,9 +635,10 @@ Enable it in `config.json`:
 - Existing comments retain their author and timestamp.
 - Engineering comment text is copied without AI summaries or text rewriting.
 - Intermediate field revisions remain available in the SQLite audit ledger.
-- Status, priority, technical-field, comment, attachment, and critical-event categories are kept separate.
+- Status, priority, technical-field, comment, and critical-event categories are kept separate, except when manual category merging is enabled.
 - Grouping never combines different work items, organizations, projects, or fixed time windows.
-- Preview mode prints the exact proposed grouped Jira comment text and source events.
+- Preview mode prints a human-readable representation of proposed grouped comments and their source events; Jira uses formatted ADF for the posted comments.
+- Attachment-only groups are not posted as grouped comments; attachment processing is shown separately.
 
 Grouping uses deterministic markers and SQLite event-to-comment mappings. Before grouping, it reconciles standalone and grouped events against existing Jira comments, including legacy markers. Failed events and deleted targets remain eligible for recovery; unknown group membership or ambiguous matching requires manual review. Jira posting is reconciled after uncertain outcomes before it retries. Attachment uploads and comment posting remain independent. Set `"enabled": false` to retain single-event synchronization.
 
@@ -466,7 +658,7 @@ The application does not use ticket title similarity as evidence. It reuses exac
 
 If Jira creates a ticket but the SQLite mapping update fails, a durable creation claim is retained. Reprocessing the ADO item checks that claim and the Jira label/URL before any new creation attempt.
 
-Generated Jira comments use context-specific headings that lead with the useful state or field changes. Field updates use bold field names in an "Updated fields" bullet list, while work item, revision, changed-by, and changed-date details appear in a separate muted-gray metadata line. Engineering comment bodies retain their source paragraphs and lists, with the author in bold and timestamp in muted gray. The sync-reference footer remains muted and supports retry reconciliation; older comments with bracketed markers are still recognized. Grouped updates put engineering comments, field changes, status changes, and attachments before their technical metadata.
+Generated Jira comments use context-specific headings that lead with the useful state or field changes. Field updates use bold field names in an "Updated fields" bullet list, while work item, revision, changed-by, and changed-date details appear in a separate muted-gray metadata line. Engineering comment bodies retain their source paragraphs and lists, with the author in bold and timestamp in muted gray. The sync-reference footer remains muted and supports retry reconciliation; older comments with bracketed markers are still recognized. Grouped comments put engineering comments, field changes, and status changes before their technical metadata.
 
 Non-status field update comments include the Azure DevOps field names, previous and new values, revision, and editor. HTML field values such as descriptions are converted to readable plain text, and formatting-only changes that render identically are omitted. State and audit-only fields are omitted because status comments already cover state changes. The initial work item creation revision is not treated as a field update. The first sync checks the latest revision; later runs process new revisions incrementally and retry any revision left pending by a prior failure.
 

@@ -40,6 +40,7 @@ from config import (
 from models import RUNTIME
 from network import call_with_retry
 from transforms import (
+    ado_image_attachment_identity,
     comment_timestamp_sort_key,
     ado_html_to_jira_adf_content,
     extract_ado_work_item_ids,
@@ -47,6 +48,7 @@ from transforms import (
     format_ado_field_name,
     format_ado_timestamp,
     get_comment_attachment_urls,
+    get_description_image_attachments,
     get_comment_author,
     get_jira_comment_text,
     jira_comment_matching_text,
@@ -142,6 +144,13 @@ def _sync_outcome(created, reused, summary):
     if changed:
         return "EXISTING_TICKET_UPDATED"
     return "NO_CHANGES_REQUIRED"
+
+
+def _jira_comment_update_groups(groups):
+    return [
+        group for group in (groups or [])
+        if group.get("category") != "attachments"
+    ]
 
 
 def _print_sync_outcome(
@@ -351,6 +360,41 @@ def _attachment_source_record(attachment):
     }
 
 
+def _print_description_image_recovery_links(work_items, attachments, jira_attachments, issue_key):
+    if not any(item.get("description_images") for item in work_items):
+        return
+    jira_base_url = safe_link_url(RUNTIME.config.jira_base_url.rstrip("/"))
+    print("Description image attachment links (insert manually; Jira description is unchanged):")
+    known_ids = {str(item.get("id")) for item in jira_attachments if item.get("id")}
+    for work_item in work_items:
+        for index, image in enumerate(work_item.get("description_images", []), 1):
+            image_identity = ado_image_attachment_identity(image["url"], work_item["organization_url"])
+            attachment = next((
+                item for item in attachments
+                if item.get("description_image")
+                and str(item["work_item_id"]) == str(work_item["work_item_id"])
+                and item["organization_url"] == work_item["organization_url"]
+                and ado_image_attachment_identity(item["url"], item["organization_url"]) == image_identity
+            ), None)
+            event = _get_ledger_event(
+                work_item["organization_url"], work_item["work_item_id"],
+                "attachment", attachment["url"], issue_key,
+            ) if attachment else None
+            target_id = str(event.get("target_id") or "") if event else ""
+            name = "".join(char for char in image["name"] if 32 <= ord(char) != 127)
+            if (
+                jira_base_url and event and event["status"] in {"uploaded", "uploaded_existing"}
+                and target_id in known_ids and re.fullmatch(r"[0-9]+", target_id)
+            ):
+                url = f"{jira_base_url}/rest/api/3/attachment/content/{target_id}"
+                print(f"ADO {work_item['work_item_id']} image {index} ({name}): {url}")
+            else:
+                print(
+                    f"ADO {work_item['work_item_id']} image {index} ({name}): "
+                    "Jira attachment not verified; manual review required."
+                )
+
+
 def _work_item_event_identity(source_org, work_item_id, source_id):
     return source_org, str(work_item_id), str(source_id)
 
@@ -485,9 +529,7 @@ def _reconcile_group_inputs(
         source_org=source_org, project=project, config=grouping_config,
     )
     recovered_groups = []
-    for group in raw_groups:
-        if group["category"] == "attachments":
-            continue
+    for group in _jira_comment_update_groups(raw_groups):
         existing = _find_jira_comment(jira_comments, marker=group["marker"])
         if existing:
             if not existing.get("id"):
@@ -1283,7 +1325,10 @@ def _build_jira_issue_description(prefix, work_item_id, ado_fields):
         seen_fields.add(field_reference_name)
         value = ado_fields.get(field_reference_name)
         plain_value = remove_html_formatting(str(value)) if value else ""
-        if not plain_value:
+        field_content = ado_html_to_jira_adf_content(
+            value, image_organization_url=RUNTIME.config.ado_configs[prefix]["organization_url"],
+        )
+        if not plain_value and not field_content:
             continue
         content.append(
             {
@@ -1297,8 +1342,14 @@ def _build_jira_issue_description(prefix, work_item_id, ado_fields):
                 ],
             }
         )
-        preview_lines.extend(["", label, plain_value])
-        content.extend(ado_html_to_jira_adf_content(value))
+        if value and re.search(r"<\s*img\b", str(value), re.IGNORECASE):
+            preview_value = "\n".join(
+                get_jira_comment_text(block) for block in field_content
+            )
+        else:
+            preview_value = plain_value
+        preview_lines.extend(["", label, preview_value])
+        content.extend(field_content)
     return {"type": "doc", "version": 1, "content": content}, "\n".join(preview_lines)
 
 
@@ -2377,6 +2428,45 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 work_item_id,
                 work_item["pat"],
             )
+            description_images, unsupported_images = get_description_image_attachments(
+                (getattr(ado_work_item, "fields", {}) or {}).get("System.Description"),
+                work_item["organization_url"],
+            )
+            image_sync_enabled = config.get("sync_description_images", False)
+            if not isinstance(image_sync_enabled, bool):
+                raise ValueError("sync_description_images must be a boolean.")
+            if description_images and not image_sync_enabled:
+                LOGGER.warning(
+                    "ADO work item %s has %d description image(s); transfer is disabled.",
+                    work_item_id, len(description_images),
+                )
+            if unsupported_images:
+                LOGGER.warning(
+                    "ADO work item %s has %d unsupported or missing description image reference(s); "
+                    "external and embedded data images are not downloaded.",
+                    work_item_id, unsupported_images,
+                )
+            if image_sync_enabled:
+                work_item["description_images"] = description_images
+                relation_images = {
+                    ado_image_attachment_identity(item["url"], work_item["organization_url"]): item
+                    for item in ado_attachments
+                }
+                for image in description_images:
+                    identity = ado_image_attachment_identity(image["url"], work_item["organization_url"])
+                    if identity in relation_images:
+                        relation_images[identity]["description_image"] = True
+                    else:
+                        image["description_image"] = True
+                        ado_attachments.append({**image, "work_item_id": work_item_id})
+                if unsupported_images:
+                    _record_failure(
+                        failures,
+                        f"ADO work item {work_item_id} has {unsupported_images} unsupported "
+                        "or missing description image reference(s); manual review is required.",
+                        jira_issue_key, "description_image",
+                        source_org=work_item["organization_url"], work_item_id=work_item_id,
+                    )
             for attachment in ado_attachments:
                 attachment["ado"] = work_item["prefix"]
                 attachment["organization_url"] = work_item["organization_url"]
@@ -2579,6 +2669,16 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
         for comment in jira_comments
     }
     unique_attachments = {attachment["url"]: attachment for attachment in attachments}
+    description_images_by_identity = {
+        (
+            attachment["organization_url"],
+            str(attachment["work_item_id"]),
+            ado_image_attachment_identity(attachment["url"], attachment["organization_url"]),
+        ): attachment["url"]
+        for attachment in unique_attachments.values()
+        if attachment.get("description_image")
+    }
+    attachment_url_aliases = {}
     organization_urls_by_prefix = {
         work_item["prefix"]: work_item["organization_url"]
         for work_item in work_items
@@ -2620,6 +2720,14 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
         comment_attachment_count += len(comment_attachments)
         for comment_attachment in comment_attachments:
             url = comment_attachment["url"]
+            organization_url = organization_urls_by_prefix[comment["ADO"]]
+            image_identity = ado_image_attachment_identity(url, organization_url)
+            existing_url = description_images_by_identity.get(
+                (organization_url, str(comment["WorkItemId"]), image_identity)
+            ) if image_identity else None
+            if existing_url:
+                attachment_url_aliases[url] = existing_url
+                continue
             unique_attachments.setdefault(
                 url,
                 {
@@ -2686,6 +2794,16 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             jira_issue_key,
         )
         if event and event["status"] in {"uploaded", "uploaded_existing", "linked"}:
+            continue
+        if attachment.get("description_image") and event and event["status"] == "upload_pending":
+            _record_failure(
+                failures,
+                f"Description image {attachment['name']} has an uncertain prior upload; "
+                "review Jira attachments and the ledger before retrying.",
+                jira_issue_key, "description_image",
+                source_org=source_org, work_item_id=attachment["work_item_id"],
+                source_id=source_id,
+            )
             continue
         attachments_to_process.append(attachment)
         try:
@@ -2840,8 +2958,9 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 )
     if grouping_enabled:
         print("\nGrouped Jira comment preview")
-        print(f"Proposed grouped comments: {len(update_groups)}")
-        for group in update_groups:
+        comment_groups = _jira_comment_update_groups(update_groups)
+        print(f"Proposed grouped comments: {len(comment_groups)}")
+        for group in comment_groups:
             print("\n" + render_group(group, format_timestamp=format_ado_timestamp))
     if oversized_attachments:
         limit_mb = RUNTIME.config.max_attachment_bytes // (1024 * 1024)
@@ -2865,6 +2984,9 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
         )
 
     if preview_only:
+        _print_description_image_recovery_links(
+            work_items, unique_attachments.values(), jira_attachments, jira_issue_key,
+        )
         print("Preview only: no Jira updates were written.")
         return {
             "jira_issue_key": jira_issue_key,
@@ -2986,12 +3108,25 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
     reconciled_attachment_count = 0
     for attachment in attachments_to_process:
         try:
+            upload_options = {}
+            if attachment.get("description_image"):
+                def claim_image_upload(filename):
+                    if not RUNTIME.ledger.claim_description_image_upload(
+                        attachment["organization_url"], attachment["work_item_id"],
+                        attachment["url"], jira_issue_key, filename, RUNTIME.run_id,
+                    ):
+                        raise RuntimeError(
+                            "Description image already uploaded or upload outcome is uncertain; "
+                            "manual review is required."
+                        )
+                upload_options["before_description_image_upload"] = claim_image_upload
             uploaded_attachment, message, fallback_link = jira_client.upload_jira_attachment(
                 jira_issue_key,
                 attachment,
                 attachment["pat"],
                 jira_api_token,
                 known_attachment_ids,
+                **upload_options,
             )
             LOGGER.info(message)
             if fallback_link:
@@ -3016,6 +3151,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                     details=fallback_link,
                 )
             if uploaded_attachment:
+                jira_attachments.append(uploaded_attachment)
                 was_reconciled = uploaded_attachment.get("_reconciled", False)
                 if was_reconciled:
                     reconciled_attachment_count += 1
@@ -3055,16 +3191,17 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 )
         except Exception as error:
             LOGGER.error("Attachment upload failed for %s: %s", attachment["name"], error)
-            _complete_ledger_event(
-                attachment["organization_url"],
-                attachment["work_item_id"],
-                "attachment",
-                attachment["url"],
-                jira_issue_key,
-                "failed",
-                details={"error": str(error)},
-                source_data=_attachment_source_record(attachment),
-            )
+            if not attachment.get("description_image"):
+                _complete_ledger_event(
+                    attachment["organization_url"],
+                    attachment["work_item_id"],
+                    "attachment",
+                    attachment["url"],
+                    jira_issue_key,
+                    "failed",
+                    details={"error": str(error)},
+                    source_data=_attachment_source_record(attachment),
+                )
             _record_failure(
                 failures,
                 f"Attachment {attachment['name']}: {error}",
@@ -3075,15 +3212,15 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 source_id=attachment["url"],
             )
 
+    _print_description_image_recovery_links(
+        work_items, unique_attachments.values(), jira_attachments, jira_issue_key,
+    )
     grouped_posted_count = 0
     new_comments_posted_count = 0
     comments_reconciled_count = 0
     grouped_skipped_count = 0
     if grouping_enabled:
-        for group in update_groups:
-            if group["category"] == "attachments":
-                continue
-
+        for group in _jira_comment_update_groups(update_groups):
             marker = group["marker"]
             mapping_status = "pending"
             mapping_target = None
@@ -3142,14 +3279,14 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                         organization_urls_by_prefix[payload["ADO"]],
                     )
                     attachment_links.extend(
-                        uploaded_by_url[item["url"]]
+                        uploaded_by_url[attachment_url_aliases.get(item["url"], item["url"])]
                         for item in comment_attachments
-                        if item["url"] in uploaded_by_url
+                        if attachment_url_aliases.get(item["url"], item["url"]) in uploaded_by_url
                     )
                     attachment_links.extend(
-                        fallback_links[item["url"]]
+                        fallback_links[attachment_url_aliases.get(item["url"], item["url"])]
                         for item in comment_attachments
-                        if item["url"] in fallback_links
+                        if attachment_url_aliases.get(item["url"], item["url"]) in fallback_links
                     )
 
                 body = render_group_adf(group, format_timestamp=format_ado_timestamp)
@@ -3291,14 +3428,14 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             comment["CommentText"], organization_urls_by_prefix[comment["ADO"]]
         )
         attachment_links = [
-            uploaded_by_url[item["url"]]
+            uploaded_by_url[attachment_url_aliases.get(item["url"], item["url"])]
             for item in comment_attachments
-            if item["url"] in uploaded_by_url
+            if attachment_url_aliases.get(item["url"], item["url"]) in uploaded_by_url
         ]
         attachment_links.extend(
-            fallback_links[item["url"]]
+            fallback_links[attachment_url_aliases.get(item["url"], item["url"])]
             for item in comment_attachments
-            if item["url"] in fallback_links
+            if attachment_url_aliases.get(item["url"], item["url"]) in fallback_links
         )
         legacy_text = [
             jira_comment_matching_text(comment_header, comment["PlainText"]),

@@ -19,6 +19,7 @@ class AppConfig:
     queue_monitor: dict[str, Any] = field(default_factory=dict)
     update_grouping: dict[str, Any] = field(default_factory=dict)
     unattended: dict[str, Any] = field(default_factory=dict)
+    notifications: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

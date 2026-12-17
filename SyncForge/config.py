@@ -13,6 +13,7 @@ from models import AppConfig, RUNTIME
 import ado_client
 from network import create_http_session
 from transforms import safe_link_url
+from notification import validate_notification_config
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -339,6 +340,8 @@ def load_configuration():
         if not isinstance(unattended.get("allow_jira_writes", False), bool):
             raise ValueError("unattended.allow_jira_writes must be a boolean.")
         validate_controlled_write(unattended)
+        notifications = configuration.get("notifications", {})
+        validate_notification_config(notifications)
     except (KeyError, TypeError, AttributeError) as error:
         raise RuntimeError(
             "Configuration must include ado_configs and jira settings."
@@ -359,6 +362,7 @@ def load_configuration():
         queue_monitor=queue_monitor,
         update_grouping=update_grouping,
         unattended=unattended,
+        notifications=notifications,
     )
     RUNTIME.logger.info(
         "Loaded configuration for %d Azure DevOps organization(s).",

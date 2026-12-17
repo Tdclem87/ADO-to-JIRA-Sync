@@ -308,6 +308,47 @@ class QueueClassificationTests(unittest.TestCase):
                     self.assertEqual(result["controlled_write"]["blocked_review"][0]["work_item_id"], 103)
                 run.assert_not_called()
 
+    def test_ambiguous_mbsd_ids_cannot_write_even_when_fully_configured(self):
+        candidates = [
+            {
+                "organization": self.org,
+                "organization_prefix": "SUP",
+                "project": "Support Team",
+                "work_item_id": work_item_id,
+                "title": "Ambiguous MBSD association",
+                "classification": "REVIEW_REQUIRED",
+                "reason_details": ["ambiguous_or_missing_jira_mapping"],
+                "jira_issue_key": None,
+            }
+            for work_item_id in (524142, 527011)
+        ]
+        discovery = {
+            "candidates": candidates,
+            "errors": [],
+            "summary": {"review_required": 2},
+        }
+        unattended = {
+            "allow_jira_writes": True,
+            "controlled_write": {
+                "enabled": True,
+                "max_work_items_per_run": 2,
+                "allowlist": [
+                    {"organization": "SUP", "project": "Support Team", "work_item_id": item}
+                    for item in (524142, 527011)
+                ],
+            },
+        }
+        result, run, _ = self.run_controlled(
+            discovery, unattended, preview=False, allow=True,
+        )
+        run.assert_not_called()
+        self.assertTrue(result["jira_writes_enabled"])
+        self.assertEqual(result["processed"], 0)
+        self.assertEqual(
+            {item["work_item_id"] for item in result["controlled_write"]["blocked_review"]},
+            {524142, 527011},
+        )
+
     def test_terminal_or_unchanged_on_revalidation_is_skipped(self):
         self.mapping(103)
         discovery = self.discover({103: self.item(103, state="Closed")}, tags=[])
@@ -537,6 +578,14 @@ class QueueClassificationTests(unittest.TestCase):
         result = self.discover({108: self.item(108, tags="i3v")})
         self.assertEqual(result["candidates"][0]["classification"], "REVIEW_REQUIRED")
         self.assertIn("ambiguous_or_missing_jira_mapping", result["candidates"][0]["reason_details"])
+
+    def test_attachment_only_update_groups_are_not_presented_as_jira_comments(self):
+        groups = [
+            {"category": "attachments", "marker": "[SYNCFORGE_GROUP:attachment]"},
+            {"category": "technical_fields", "marker": "[SYNCFORGE_GROUP:field]"},
+        ]
+        filtered = sync_service._jira_comment_update_groups(groups)
+        self.assertEqual(filtered, [groups[1]])
 
     def test_jira_key_case_and_historical_no_change_mapping_evidence(self):
         self.ledger.save_created_issue(self.org, "510628", "MBSD", "MBSD-165", "label")

@@ -788,6 +788,50 @@ class SyncLedger:
         )
         self.connection.commit()
 
+    def claim_description_image_upload(
+        self, source_org, work_item_id, source_id, jira_issue_key, filename, run_id
+    ):
+        try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            row = self.connection.execute(
+                """
+                SELECT jira_issue_key, status FROM sync_events
+                WHERE source_org = ? AND work_item_id = ? AND event_type = 'attachment'
+                  AND source_id = ? AND jira_issue_key = ? COLLATE NOCASE
+                """,
+                (source_org, str(work_item_id), str(source_id), jira_issue_key),
+            ).fetchone()
+            if row and row["status"] != "failed":
+                self.connection.rollback()
+                return False
+            if row:
+                self.connection.execute(
+                    """
+                    DELETE FROM sync_events
+                    WHERE source_org = ? AND work_item_id = ? AND event_type = 'attachment'
+                      AND source_id = ? AND jira_issue_key = ?
+                    """,
+                    (source_org, str(work_item_id), str(source_id), row["jira_issue_key"]),
+                )
+            self.connection.execute(
+                """
+                INSERT INTO sync_events
+                (source_org, work_item_id, event_type, source_id, jira_issue_key,
+                 status, target_id, details_json, updated_at, run_id)
+                VALUES (?, ?, 'attachment', ?, ?, 'upload_pending', NULL, ?, ?, ?)
+                """,
+                (
+                    source_org, str(work_item_id), str(source_id), jira_issue_key,
+                    json.dumps({"filename": filename}), datetime.now(timezone.utc).isoformat(),
+                    run_id,
+                ),
+            )
+            self.connection.commit()
+            return True
+        except Exception:
+            self.connection.rollback()
+            raise
+
     def record_decision(
         self,
         run_id,

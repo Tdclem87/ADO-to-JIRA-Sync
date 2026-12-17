@@ -1,10 +1,12 @@
 import json
 import tempfile
 import time
+import warnings
 from pathlib import Path
 from urllib.parse import quote
 
 import requests
+from PIL import Image, UnidentifiedImageError
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 
 from models import RUNTIME
@@ -80,10 +82,12 @@ def get_attachment_size(attachment, pat):
     head_response = RUNTIME.session.head(
         attachment["url"],
         auth=("", pat),
-        allow_redirects=True,
+        allow_redirects=not attachment.get("description_image", False),
         timeout=30,
     )
     try:
+        if attachment.get("description_image") and 300 <= head_response.status_code < 400:
+            raise RuntimeError("ADO image download redirected; manual review is required.")
         if head_response.status_code not in {401, 403, 405, 501}:
             head_response.raise_for_status()
             content_length = head_response.headers.get("Content-Length")
@@ -96,14 +100,20 @@ def get_attachment_size(attachment, pat):
     finally:
         head_response.close()
 
+    get_kwargs = {}
+    if attachment.get("description_image"):
+        get_kwargs["allow_redirects"] = False
     get_response = RUNTIME.session.get(
         attachment["url"],
         auth=("", pat),
         headers={"Range": "bytes=0-0"},
         stream=True,
         timeout=30,
+        **get_kwargs,
     )
     try:
+        if attachment.get("description_image") and 300 <= get_response.status_code < 400:
+            raise RuntimeError("ADO image download redirected; manual review is required.")
         if get_response.status_code in {401, 403, 405, 501}:
             return None
         get_response.raise_for_status()
@@ -389,19 +399,26 @@ def _find_new_jira_attachment(
 
 
 def upload_jira_attachment(
-    issue_key, attachment, pat, jira_api_token, known_attachment_ids
+    issue_key, attachment, pat, jira_api_token, known_attachment_ids, *,
+    before_description_image_upload=None,
 ):
     config = RUNTIME.config
     filename = get_attachment_filename(attachment)
 
     temporary_path = None
     try:
+        request_options = {}
+        if attachment.get("description_image"):
+            request_options["allow_redirects"] = False
         with RUNTIME.session.get(
             attachment["url"],
             auth=("", pat),
             stream=True,
             timeout=30,
+            **request_options,
         ) as response:
+            if attachment.get("description_image") and 300 <= response.status_code < 400:
+                raise RuntimeError("ADO image download redirected; manual review is required.")
             response.raise_for_status()
             content_type = response.headers.get(
                 "Content-Type", "application/octet-stream"
@@ -436,7 +453,32 @@ def upload_jira_attachment(
                             "url": attachment["url"],
                         }
                     temporary_file.write(chunk)
+        if attachment.get("description_image"):
+            content_type, extension = _validate_description_image(temporary_path, content_type)
+            if Path(filename).suffix.lower() not in extension:
+                filename = str(Path(filename).with_suffix(extension[0]))
         with open(temporary_path, "rb") as attachment_file:
+            if attachment.get("description_image"):
+                if before_description_image_upload is None:
+                    raise RuntimeError("Description image upload requires a durable claim.")
+                before_description_image_upload(filename)
+                encoder = MultipartEncoder(
+                    fields={"file": (filename, attachment_file, content_type)}
+                )
+                upload_response = RUNTIME.session.post(
+                    f"{config.jira_base_url}/rest/api/3/issue/{issue_key}/attachments",
+                    data=encoder,
+                    auth=(config.jira_email, jira_api_token),
+                    headers={
+                        "X-Atlassian-Token": "no-check",
+                        "Content-Type": encoder.content_type,
+                    },
+                    timeout=30,
+                )
+                upload_response.raise_for_status()
+                uploaded_attachment = upload_response.json()[0]
+                known_attachment_ids.add(uploaded_attachment.get("id"))
+                return uploaded_attachment, f"Uploaded attachment: {filename}", None
             for attempt in range(4):
                 def create_encoder():
                     attachment_file.seek(0)
@@ -504,6 +546,35 @@ def upload_jira_attachment(
     finally:
         if temporary_path:
             Path(temporary_path).unlink(missing_ok=True)
+
+
+def _validate_description_image(path, content_type):
+    formats = {
+        "PNG": ("image/png", (".png",)),
+        "JPEG": ("image/jpeg", (".jpg", ".jpeg")),
+        "GIF": ("image/gif", (".gif",)),
+        "WEBP": ("image/webp", (".webp",)),
+    }
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(path) as image:
+                actual_format = image.format
+                if image.width * image.height > 25_000_000:
+                    raise ValueError("ADO description image exceeds the 25 million pixel safety limit.")
+                image.verify()
+            with Image.open(path) as image:
+                image.load()
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError,
+            Image.DecompressionBombWarning) as error:
+        raise ValueError("ADO description image is invalid or too large to decode.") from error
+    if actual_format not in formats:
+        raise ValueError("ADO description image format is not supported.")
+    expected_type, extensions = formats[actual_format]
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    if media_type not in {expected_type, "application/octet-stream"}:
+        raise ValueError("ADO description image type does not match its contents.")
+    return expected_type, extensions
 
 
 def add_jira_comment(

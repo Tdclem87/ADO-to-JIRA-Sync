@@ -9,6 +9,9 @@ SyncForge/audit/
 SyncForge/*.sqlite3
 SyncForge/*.sqlite3-shm
 SyncForge/*.sqlite3-wal
+SyncForge/notification_state.json
+notification_file_outbox.sqlite3
+notification_file_outbox.sqlite3-*
 
 # Generated output
 *.csv

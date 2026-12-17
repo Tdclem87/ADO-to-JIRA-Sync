@@ -215,6 +215,7 @@ def _jira_adf_inline_content(children, marks=None, trim=True):
             if mark not in child_marks:
                 child_marks.append(mark)
         elif tag == "a" and safe_link_url(child["attrs"].get("href")):
+            child_marks = [mark for mark in child_marks if mark["type"] != "link"]
             child_marks.append(
                 {"type": "link", "attrs": {"href": child["attrs"]["href"]}}
             )
@@ -302,7 +303,7 @@ def _jira_adf_plain_text(node):
     return "".join(_jira_adf_plain_text(child) for child in node["children"])
 
 
-def ado_html_to_jira_adf_content(value):
+def ado_html_to_jira_adf_content(value, *, image_organization_url=None):
     text = str(value or "")
     if not text.strip():
         return []
@@ -316,6 +317,35 @@ def ado_html_to_jira_adf_content(value):
     parser = JiraDescriptionParser()
     parser.feed(text)
     parser.close()
+    if image_organization_url:
+        image_number = 0
+
+        def link_images(node):
+            nonlocal image_number
+            for index, child in enumerate(node["children"]):
+                if isinstance(child, str):
+                    continue
+                if child["tag"] != "img":
+                    link_images(child)
+                    continue
+                image_number += 1
+                attrs = child["attrs"]
+                source = attrs.get("src") or attrs.get("data-src") or attrs.get("data-original")
+                if source and ado_image_attachment_identity(source, image_organization_url):
+                    source_url = urljoin(image_organization_url.rstrip("/") + "/", source)
+                    url = urlparse(source_url)._replace(query="", fragment="").geturl()
+                    if safe_link_url(url):
+                        name = get_attachment_filename({
+                            "url": source_url, "name": attrs.get("alt") or "Image",
+                        })
+                        node["children"][index] = {
+                            "tag": "a", "attrs": {"href": url},
+                            "children": [f"[ADO image {image_number}: {name}]"],
+                        }
+                        continue
+                node["children"][index] = f"[Image {image_number} unavailable: unsupported source]"
+
+        link_images(parser.root)
     return _jira_adf_blocks(parser.root["children"])
 
 
@@ -333,9 +363,88 @@ class AttachmentLinkParser(HTMLParser):
                 or attributes.get("data-original")
             )
             if image_url:
-                self.urls[image_url] = attributes.get("alt") or "screenshot.png"
+                self.urls.setdefault(
+                    image_url,
+                    attributes.get("alt") or "screenshot.png",
+                )
         elif tag == "a" and attributes.get("href"):
             self.urls.setdefault(attributes["href"], None)
+
+
+def ado_image_attachment_identity(url, organization_url):
+    """Identify an attachment only within the configured HTTPS ADO organization."""
+    try:
+        base = urlparse(organization_url)
+        candidate = urlparse(urljoin(organization_url.rstrip("/") + "/", url))
+        if (
+            base.scheme.lower() != "https"
+            or candidate.scheme.lower() != "https"
+            or candidate.hostname != base.hostname
+            or candidate.port != base.port
+            or candidate.username is not None
+            or candidate.password is not None
+            or candidate.fragment
+            or "\\" in candidate.geturl()
+            or any(ord(char) < 32 or ord(char) == 127 for char in unquote(candidate.geturl()))
+            or re.search(r"%2f|%5c", candidate.path, re.IGNORECASE)
+        ):
+            return None
+        if any(key.casefold() not in {"filename", "api-version"}
+               for key, _ in parse_qsl(candidate.query, keep_blank_values=True)):
+            return None
+        path = unquote(candidate.path)
+        base_path = unquote(base.path).rstrip("/")
+        if any(part in {".", ".."} for part in path.split("/")):
+            return None
+        if not path.casefold().startswith(base_path.casefold() + "/"):
+            return None
+        suffix = path[len(base_path):]
+        if not re.fullmatch(
+            r"/(?:[^/]+/)?_apis/wit/attachments/"
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            suffix, re.IGNORECASE,
+        ):
+            return None
+        return (candidate.hostname.casefold(), candidate.port, path.casefold())
+    except (TypeError, ValueError):
+        return None
+
+
+def get_description_image_attachments(description, organization_url):
+    class ImageParser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.images = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag.lower() == "img":
+                self.images.append(dict(attrs))
+
+        def handle_startendtag(self, tag, attrs):
+            self.handle_starttag(tag, attrs)
+
+    parser = ImageParser()
+    parser.feed(str(description or ""))
+    parser.close()
+    images = []
+    seen = set()
+    unsupported = 0
+    for image in parser.images:
+        source = image.get("src") or image.get("data-src") or image.get("data-original")
+        identity = ado_image_attachment_identity(source, organization_url) if source else None
+        if identity is None:
+            unsupported += 1
+            continue
+        if identity not in seen:
+            seen.add(identity)
+            source_url = urljoin(organization_url.rstrip("/") + "/", source)
+            images.append({
+                "url": urlparse(source_url)._replace(query="", fragment="").geturl(),
+                "name": get_attachment_filename({
+                    "url": source_url, "name": image.get("alt") or "Image",
+                }),
+            })
+    return images, unsupported
 
 
 def _html_entity_decode(text):
@@ -482,6 +591,8 @@ def get_comment_attachment_urls(comment_text, organization_url):
         elif not parsed_url.scheme:
             url = urljoin(organization_url, url)
         if urlparse(url).scheme in {"http", "https"}:
+            if ado_image_attachment_identity(url, organization_url) is None:
+                continue
             attachments.append({"url": url, "name": name})
     return attachments
 

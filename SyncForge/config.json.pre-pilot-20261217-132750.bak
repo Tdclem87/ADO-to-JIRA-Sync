@@ -1,0 +1,148 @@
+{
+  "notifications": {
+    "enabled": true,
+    "provider": "power_automate_file",
+    "file": {
+      "output_directory": "C:\\Users\\TimClements\\OneDrive - i3 Verticals\\SyncForge\\FailureNotifications"
+    },
+    "failure_only": true
+  },
+  "ado_configs": {
+    "MBSD": {
+      "organization_url": "https://dev.azure.com/MPI-Production",
+      "jira_issue_type_mappings": {
+        "Product Backlog Item": "Change",
+        "Bug": "Incident"
+      },
+      "jira_create_field_defaults": {
+        "Product Backlog Item": {
+          "Change": {
+            "customfield_10546": {
+              "id": "10837"
+            }
+          }
+        },
+        "Bug": {
+          "Incident": {}
+        }
+      }
+    },
+    "ONSD": {
+      "organization_url": "https://dev.azure.com/LTCOperations",
+      "jira_issue_type_mappings": {
+        "Feature": "Change",
+        "Task": "Incident",
+        "Bug": "Incident",
+        "Issue": "Incident",
+        "User Story": "Change"
+      },
+      "jira_create_field_defaults": {
+        "Feature": {
+          "Change": {
+            "customfield_10546": {
+              "id": "10836"
+            }
+          }
+        },
+        "Task": {
+          "Incident": {}
+        },
+        "Bug": {
+          "Incident": {}
+        },
+        "Issue": {
+          "Incident": {}
+        },
+        "User Story": {
+          "Change": {
+            "customfield_10546": {
+              "id": "10836"
+            }
+          }
+        }
+      }
+    }
+  },
+  "jira": {
+    "base_url": "https://i3verticals.atlassian.net",
+    "email": "tclements@i3verticals.com"
+  },
+  "update_grouping": {
+    "enabled": true,
+    "window_minutes": 15,
+    "manual_mode": "immediate",
+    "automated_mode": "grouped",
+    "merge_manual_update_categories": true,
+    "categories": {
+      "status_assignment": true,
+      "priority_classification": true,
+      "engineering_comments": true,
+      "technical_fields": true,
+      "attachments": true,
+      "critical_events": true
+    },
+    "critical": {
+      "field_names": [],
+      "states": []
+    }
+  },
+  "queue_monitor": {
+    "checkpoint_path": "queue_checkpoints.json",
+    "rules": [
+      {
+        "enabled": true,
+        "organization_prefixes": [
+          "MBSD"
+        ],
+        "projects": [
+          "Business Functions"
+        ],
+        "assigned_users": [
+          "Tim Clements"
+        ],
+        "tags": [
+          "i3v",
+          "i3verticals",
+          "i3*"
+        ],
+        "monitor_changed_since_checkpoint": true,
+        "include_synchronized": true,
+        "initial_lookback_days": 7
+      },
+      {
+        "enabled": true,
+        "organization_prefixes": [
+          "ONSD"
+        ],
+        "projects": [
+          "IRP Modernization"
+        ],
+        "assigned_users": [
+          "Tim Clements",
+          "Devin Donovan",
+          "Alok Shah",
+          "Vijay Rajan"
+        ],
+        "tags": [],
+        "monitor_changed_since_checkpoint": false,
+        "include_synchronized": false,
+        "initial_lookback_days": 7
+      }
+    ],
+    "enabled": true
+  },
+  "unattended": {
+    "allow_jira_writes": false,
+    "controlled_write": {
+      "enabled": false,
+      "max_work_items_per_run": 1,
+      "allowlist": [
+        {
+          "organization": "ONSD",
+          "project": "IRP Modernization",
+          "work_item_id": 207787
+        }
+      ]
+    }
+  }
+}

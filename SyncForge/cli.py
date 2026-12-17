@@ -1,6 +1,8 @@
 import argparse
 import logging
+import json
 import os
+import sqlite3
 import sys
 from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timezone
@@ -22,6 +24,14 @@ from sync_ledger import SyncLedger
 from sync_service import run_sync, run_unattended_monitor
 from menu import run_main_menu
 from run_lock import ExecutionLock
+from notification import (
+    acquire_oauth_token,
+    oauth_environment_status,
+    retry_file_notification,
+    send_message,
+    send_failure_notification,
+    smtp_diagnostics,
+)
 
 
 def build_parser():
@@ -47,6 +57,21 @@ def build_parser():
         "--config",
         default=None,
         help="Path to an alternate config.json.",
+    )
+    parser.add_argument(
+        "--smtp-diagnostic",
+        action="store_true",
+        help="Check Microsoft 365 SMTP connectivity without sending email.",
+    )
+    parser.add_argument(
+        "--smtp-test-email",
+        action="store_true",
+        help="Send one explicitly authorized test email to the configured recipient.",
+    )
+    parser.add_argument(
+        "--retry-file-notification",
+        metavar="RUN_ID",
+        help="Retry a safely recoverable Power Automate file notification without running sync.",
     )
     verbosity = parser.add_mutually_exclusive_group()
     verbosity.add_argument(
@@ -131,6 +156,72 @@ def main(argv=None):
     if args.config:
         set_config_path(args.config)
 
+    if args.retry_file_notification:
+        if (args.preview_only or args.automated or args.allow_jira_writes
+                or args.smtp_diagnostic or args.smtp_test_email):
+            parser.error("--retry-file-notification cannot be combined with sync or SMTP options.")
+        configure_logging(console_level=logging.WARNING if args.quiet else logging.NOTSET)
+        load_configuration()
+        try:
+            result = retry_file_notification(
+                RUNTIME.config.notifications, args.retry_file_notification, RUNTIME.config.config_path
+            )
+        except (OSError, sqlite3.Error, ValueError) as error:
+            RUNTIME.logger.error("Notification retry failed: %s", type(error).__name__)
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["status"] in {"published", "duplicate_suppressed"} else 1
+
+    if args.smtp_diagnostic or args.smtp_test_email:
+        configure_logging(console_level=logging.NOTSET)
+        load_configuration()
+        notification_config = RUNTIME.config.notifications
+        smtp_config = notification_config.get("smtp", {})
+        diagnostic = smtp_diagnostics(
+            smtp_config.get("host", "smtp.office365.com"),
+            smtp_config.get("port", 587),
+        )
+        diagnostic["oauth"] = oauth_environment_status(dict(os.environ))
+        if args.smtp_test_email:
+            recipient = notification_config.get("recipient")
+            sender = notification_config.get("sender")
+            if recipient != "tclements@i3verticals.com" or not sender:
+                print(json.dumps({
+                    "status": "blocked",
+                    "reason": "Controlled test email is restricted to tclements@i3verticals.com.",
+                }, sort_keys=True))
+                return 2
+            token, oauth_error = acquire_oauth_token(dict(os.environ), allow_interactive=True)
+            if not token:
+                print(json.dumps({
+                    "status": "authentication_blocked",
+                    "reason": oauth_error,
+                    "diagnostic": diagnostic,
+                }, sort_keys=True))
+                return 2
+            from email.message import EmailMessage
+            test_message = EmailMessage()
+            test_message["From"] = sender
+            test_message["To"] = recipient
+            test_message["Subject"] = "[SyncForge] Controlled SMTP Test"
+            test_message.set_content(
+                "This is a controlled SyncForge Microsoft 365 SMTP test message.\n"
+                "No synchronization data was included.\n"
+            )
+            delivery = send_message(
+                notification_config,
+                test_message,
+                retries=0,
+            )
+            print(json.dumps({
+                "status": delivery["status"],
+                "mailbox_receipt_claim": "not_confirmed",
+                "diagnostic": diagnostic,
+            }, sort_keys=True))
+            return 0 if delivery["status"] == "accepted" else 1
+        print(json.dumps(diagnostic, sort_keys=True))
+        return 0
+
     if RUNTIME.session is None:
         RUNTIME.session = create_http_session()
     RUNTIME.ledger = SyncLedger(LEDGER_PATH, AUDIT_DIR)
@@ -168,6 +259,10 @@ def main(argv=None):
                     event_type="run",
                     decision="blocked",
                     details={"reason": "Another unattended run is active."},
+                )
+                _notify_run_failure(
+                    "Execution-lock conflict",
+                    ["Another unattended run is active."],
                 )
                 print(
                     "Another SyncForge unattended run is active.",
@@ -221,6 +316,15 @@ def main(argv=None):
             completed_at=datetime.now(timezone.utc).isoformat(),
             failure_details=details,
         )
+        category = "Unrecoverable application exception"
+        lower_error = str(error).casefold()
+        if "authentication" in lower_error or "unauthorized" in lower_error:
+            category = "Authentication failure"
+        elif "discovery" in lower_error or "incomplete" in lower_error:
+            category = "Incomplete discovery"
+        elif "configuration" in lower_error:
+            category = "Configuration error"
+        _notify_run_failure(category, details)
         RUNTIME.logger.exception("Unattended or CLI run failed: %s", error)
         print(f"Error: {error}", file=sys.stderr)
         exit_code = 1
@@ -238,3 +342,47 @@ def main(argv=None):
 
 def _run_unattended_locked(args):
     _run_unattended(args)
+
+
+def _notification_audit_path():
+    try:
+        return RUNTIME.ledger.export_run(RUNTIME.run_id)
+    except Exception:
+        RUNTIME.logger.exception("Could not export the audit for the failure notification.")
+        return None
+
+
+def _notify_run_failure(category, failures):
+    if RUNTIME.config is None:
+        return
+    notifications = getattr(RUNTIME.config, "notifications", {})
+    if not isinstance(notifications, dict) or not notifications.get("enabled", False):
+        return
+    run_state = RUNTIME.run_state
+    work_items = run_state.get("work_item_ids", [])
+    jira_keys = []
+    if run_state.get("jira_issue_key") and run_state["jira_issue_key"] not in {"FAILED", "-"}:
+        jira_keys.append(run_state["jira_issue_key"])
+    try:
+        result = send_failure_notification(
+            notifications,
+            RUNTIME.run_id,
+            run_state.get("started_at", datetime.now(timezone.utc).isoformat()),
+            category,
+            failures,
+            work_items=work_items,
+            jira_keys=jira_keys,
+            audit_path=_notification_audit_path(),
+            config_path=RUNTIME.config.config_path,
+        )
+    except (OSError, sqlite3.Error, ValueError) as error:
+        RUNTIME.logger.error("Failure notification failed: %s.", type(error).__name__)
+        return
+    log_method = RUNTIME.logger.info if result["status"] in {
+        "accepted", "published", "duplicate_suppressed", "disabled",
+    } else RUNTIME.logger.error
+    log_method("Failure notification outcome: %s.", redact_notification_result(result))
+
+
+def redact_notification_result(result):
+    return json.dumps(result, sort_keys=True, default=str)

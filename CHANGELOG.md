@@ -2,6 +2,39 @@
 
 Notable user-visible changes are recorded here for each release.
 
+## [1.7.0] - Unreleased
+
+### Added
+
+- Opt-in discovery and validated attachment transfer for images embedded in ADO
+  descriptions; uncertain image uploads require manual review.
+- New issue descriptions retain numbered links to embedded ADO images in source
+  order. Verified Jira attachment links are displayed for manual recovery without
+  automatically replacing existing descriptions.
+- Opt-in failure-only Microsoft 365 SMTP notification support with STARTTLS and OAuth 2.0.
+- Safe SMTP connectivity diagnostics and a separately authorized single-test-email workflow.
+- Durable run-ID notification suppression, bounded delivery retries, credential redaction, and grouped failure email formatting.
+- Mocked regression coverage for notification success, failure, retry, timeout, and duplicate behavior.
+- Opt-in Power Automate JSON-file failure notifications with atomic publication,
+  durable duplicate suppression, and a notification-only safe retry command.
+
+### Fixed
+
+- Grouped-comment previews and reconciliation exclude attachment-only groups,
+  matching the live posting behavior.
+- Comment image links accept validated ADO attachment URL variants and preserve
+  the first label when the same image is referenced more than once.
+- Regression coverage confirms ambiguous tracked mappings remain blocked even
+  when the work items are allowlisted for controlled writes.
+
+### Security
+
+- Description-image downloads are restricted to attachment URLs in the configured
+  HTTPS ADO organization; external and data URLs are not downloaded.
+- Notifications remain disabled until explicitly configured.
+- SMTP passwords and access tokens are not stored in repository configuration.
+- The controlled test workflow is limited to `tclements@i3verticals.com`.
+
 ## [1.6.0] - 2026-12-14
 
 ### Added
