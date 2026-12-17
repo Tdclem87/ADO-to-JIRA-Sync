@@ -157,9 +157,11 @@ Publishing a file does not confirm OneDrive synchronization, flow execution, or
 email delivery. Verify those separately with an explicitly approved controlled
 test; no live flow or email test is performed automatically. The OneDrive
 connector's file-created trigger may miss events during high change volumes;
-monitor the folder and flow and make the flow idempotent by `run_id`. If
-configuration fails before notifications are loaded, it cannot generate an
-alert. Audit and activity logs may contain more sensitive details than the alert.
+monitor the folder and flow and make the flow idempotent by `run_id`. If startup
+configuration fails, SyncForge attempts to recover the top-level notification
+settings. An alert cannot be generated if those settings or their location cannot
+be safely recovered, including when the file is not UTF-8. Audit and activity
+logs may contain more sensitive details than the alert.
 
 If staging fails before publication, correct the folder or permissions and retry
 only the stored notification (using the same `--config` if applicable):

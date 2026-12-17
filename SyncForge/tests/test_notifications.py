@@ -264,6 +264,57 @@ class PowerAutomateNotificationTests(unittest.TestCase):
         self.assertEqual(payload["run_id"], self.run_id)
         self.assertEqual(payload["failure_category"], "Configuration error")
 
+    def test_fallback_uses_only_top_level_notifications(self):
+        import config
+
+        nested = {"enabled": False}
+        cases = (
+            ({"other": {"notifications": nested}, "notifications": self.config}, self.config),
+            ({"other": {"notifications": self.config}, "notifications": nested}, nested),
+            ({"other": [{"notifications": self.config}]}, {}),
+        )
+        for contents, expected in cases:
+            with self.subTest(contents=contents):
+                self.config_path.write_text(json.dumps(contents) + " invalid", encoding="utf-8")
+                with patch.object(config, "CONFIG_PATH", self.config_path):
+                    self.assertEqual(config.load_notification_config_fallback(), expected)
+
+        self.config_path.write_text(
+            '{"other": {"text": "}, [", "broken": }, '
+            '"\\u006eotifications": ' + json.dumps(self.config) + "}",
+            encoding="utf-8",
+        )
+        with patch.object(config, "CONFIG_PATH", self.config_path):
+            self.assertEqual(config.load_notification_config_fallback(), self.config)
+
+    def test_non_utf8_startup_failure_preserves_original_error(self):
+        import cli
+        import config
+        from models import RUNTIME
+
+        self.config_path.write_bytes(b"\xff")
+        ledger = Mock()
+        stderr = StringIO()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(RUNTIME, "config", None))
+            stack.enter_context(patch.object(RUNTIME, "run_id", self.run_id))
+            stack.enter_context(patch.object(RUNTIME, "run_state", {}))
+            stack.enter_context(patch.object(RUNTIME, "session", Mock()))
+            logger = stack.enter_context(patch.object(RUNTIME, "logger", Mock()))
+            stack.enter_context(patch.object(config, "CONFIG_PATH", self.config_path))
+            stack.enter_context(patch.object(cli, "SyncLedger", return_value=ledger))
+            stack.enter_context(patch.object(cli, "configure_logging"))
+            state = stack.enter_context(patch.object(cli, "update_run_state"))
+            stack.enter_context(redirect_stderr(stderr))
+            self.assertEqual(cli.main(["--automated"]), 1)
+
+        error = state.call_args.kwargs["error"]
+        self.assertIn("invalid start byte", error)
+        self.assertIn(error, stderr.getvalue())
+        self.assertIsInstance(logger.exception.call_args.args[1], UnicodeDecodeError)
+        logger.warning.assert_called_once()
+        self.assertEqual(list(self.output.iterdir()), [])
+
     def test_file_provider_writes_safe_versioned_payload_and_suppresses_duplicate(self):
         validate_notification_config(self.config)
         first = self.send(work_items=["208108"], jira_keys=["PROJ-123"])

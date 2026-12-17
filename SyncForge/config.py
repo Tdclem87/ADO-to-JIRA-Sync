@@ -376,19 +376,63 @@ def load_notification_config_fallback():
 
     try:
         text = CONFIG_PATH.read_text(encoding="utf-8-sig")
-    except OSError:
+    except (OSError, UnicodeError) as error:
+        RUNTIME.logger.warning(
+            "Could not read notification settings from configuration: %s.",
+            type(error).__name__,
+        )
         return {}
 
-    match = re.search(r'"notifications"\s*:\s*', text)
-    if not match:
+    index = 0
+    while index < len(text) and text[index] in " \t\r\n":
+        index += 1
+    if index == len(text) or text[index] != "{":
         return {}
 
-    try:
-        notifications, _ = json.JSONDecoder().raw_decode(text, match.end())
-        validate_notification_config(notifications)
-        return notifications
-    except (json.JSONDecodeError, ValueError, TypeError):
-        return {}
+    decoder = json.JSONDecoder()
+    containers = ["{"]
+    expecting_key = True
+    index += 1
+    while index < len(text) and containers:
+        char = text[index]
+        if char == '"':
+            try:
+                value, end = decoder.raw_decode(text, index)
+            except json.JSONDecodeError:
+                RUNTIME.logger.warning("Could not recover notification settings from malformed configuration.")
+                return {}
+            if len(containers) == 1 and expecting_key:
+                separator = end
+                while separator < len(text) and text[separator] in " \t\r\n":
+                    separator += 1
+                if separator < len(text) and text[separator] == ":":
+                    expecting_key = False
+                    if value == "notifications":
+                        index = separator + 1
+                        while index < len(text) and text[index] in " \t\r\n":
+                            index += 1
+                        try:
+                            notifications, _ = decoder.raw_decode(text, index)
+                            validate_notification_config(notifications)
+                            return notifications
+                        except (ValueError, TypeError) as error:
+                            RUNTIME.logger.warning(
+                                "Could not recover notification settings from configuration: %s.",
+                                type(error).__name__,
+                            )
+                            return {}
+            index = end
+            continue
+        if char in "{[":
+            containers.append(char)
+        elif char in "}]":
+            if containers[-1] != ("{" if char == "}" else "["):
+                return {}
+            containers.pop()
+        elif char == "," and len(containers) == 1:
+            expecting_key = True
+        index += 1
+    return {}
 
 
 def set_update_grouping(enabled):
