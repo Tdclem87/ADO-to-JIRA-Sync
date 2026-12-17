@@ -225,6 +225,45 @@ class PowerAutomateNotificationTests(unittest.TestCase):
             config_path=self.config_path, **kwargs,
         )
 
+    def test_malformed_json_startup_failure_writes_one_alert(self):
+        import cli
+        import config
+        from models import RUNTIME
+
+        self.config_path.write_text(
+            json.dumps({"notifications": self.config}, indent=2)[:-1]
+            + ', "ado_configs": {',
+            encoding="utf-8",
+        )
+        ledger = Mock()
+        ledger.export_run.return_value = None
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(RUNTIME, "config", None))
+            stack.enter_context(patch.object(RUNTIME, "run_id", self.run_id))
+            stack.enter_context(patch.object(
+                RUNTIME,
+                "run_state",
+                {"started_at": "2026-12-16T12:00:00+00:00"},
+            ))
+            stack.enter_context(patch.object(RUNTIME, "session", Mock()))
+            stack.enter_context(patch.object(RUNTIME, "ledger", ledger))
+            stack.enter_context(patch.object(config, "CONFIG_PATH", self.config_path))
+            stack.enter_context(patch.object(cli, "SyncLedger", return_value=ledger))
+            stack.enter_context(patch.object(cli, "create_http_session", return_value=Mock()))
+            stack.enter_context(patch.object(cli, "configure_logging"))
+            stack.enter_context(patch.object(cli, "update_run_state"))
+            stack.enter_context(redirect_stderr(StringIO()))
+            exit_code = cli.main(["--automated"])
+
+        self.assertEqual(exit_code, 1)
+        files = list(self.output.iterdir())
+        self.assertEqual(len(files), 1)
+        payload = json.loads(files[0].read_text(encoding="utf-8"))
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["run_id"], self.run_id)
+        self.assertEqual(payload["failure_category"], "Configuration error")
+
     def test_file_provider_writes_safe_versioned_payload_and_suppresses_duplicate(self):
         validate_notification_config(self.config)
         first = self.send(work_items=["208108"], jira_keys=["PROJ-123"])

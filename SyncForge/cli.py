@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from contextlib import ExitStack, redirect_stdout
 from datetime import datetime, timezone
-
+import config as config_module
 from config import (
     AUDIT_DIR,
     LEDGER_PATH,
@@ -15,6 +15,7 @@ from config import (
     configure_logging,
     ensure_setup,
     load_configuration,
+    load_notification_config_fallback,
     set_config_path,
     update_run_state,
 )
@@ -362,9 +363,12 @@ def _notification_audit_path():
 
 
 def _notify_run_failure(category, failures):
-    if RUNTIME.config is None:
-        return
-    notifications = getattr(RUNTIME.config, "notifications", {})
+    if RUNTIME.config is not None:
+        notifications = getattr(RUNTIME.config, "notifications", {})
+        config_path = RUNTIME.config.config_path
+    else:
+        notifications = load_notification_config_fallback()
+        config_path = config_module.CONFIG_PATH
     if not isinstance(notifications, dict) or not notifications.get("enabled", False):
         return
     run_state = RUNTIME.run_state
@@ -382,7 +386,7 @@ def _notify_run_failure(category, failures):
             work_items=work_items,
             jira_keys=jira_keys,
             audit_path=_notification_audit_path(),
-            config_path=RUNTIME.config.config_path,
+            config_path=config_path,
         )
     except (OSError, sqlite3.Error, ValueError) as error:
         RUNTIME.logger.error("Failure notification failed: %s.", type(error).__name__)

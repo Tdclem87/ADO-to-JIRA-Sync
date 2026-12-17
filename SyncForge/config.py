@@ -370,6 +370,27 @@ def load_configuration():
     )
 
 
+def load_notification_config_fallback():
+    if not CONFIG_PATH.exists():
+        return {}
+
+    try:
+        text = CONFIG_PATH.read_text(encoding="utf-8-sig")
+    except OSError:
+        return {}
+
+    match = re.search(r'"notifications"\s*:\s*', text)
+    if not match:
+        return {}
+
+    try:
+        notifications, _ = json.JSONDecoder().raw_decode(text, match.end())
+        validate_notification_config(notifications)
+        return notifications
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return {}
+
+
 def set_update_grouping(enabled):
     if not isinstance(enabled, bool):
         raise ValueError("Update grouping enabled value must be true or false.")
