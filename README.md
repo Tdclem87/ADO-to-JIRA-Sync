@@ -665,6 +665,15 @@ Enable it in `config.json`:
 
 Grouping uses deterministic markers and SQLite event-to-comment mappings. Before grouping, it reconciles standalone and grouped events against existing Jira comments, including legacy markers. Failed events and deleted targets remain eligible for recovery; unknown group membership or ambiguous matching requires manual review. Jira posting is reconciled after uncertain outcomes before it retries. Attachment uploads and comment posting remain independent. Set `"enabled": false` to retain single-event synchronization.
 
+For an open-ended ADO revision timestamp, SyncForge uses the revision's actual
+`System.ChangedDate`; a missing or invalid source timestamp requires review.
+Before creating an issue, SyncForge prepares and checks all revisions in the
+selected snapshot, then uses that snapshot for the initial synchronization.
+Later revisions are picked up by a subsequent run. If a previously prepared
+open-ended revision cannot be reconciled with recorded updates after its
+timestamp changes, SyncForge requires manual review rather than risking a
+duplicate comment.
+
 ## Jira ticket matching and duplicate prevention
 
 Before creating a Jira ticket, the application resolves the ADO work item in this order:
@@ -677,7 +686,7 @@ Before creating a Jira ticket, the application resolves the ADO work item in thi
 
 The primary durable reference is the ADO source URL combined with organization and project identity. The existing `ado-<prefix>-<work-item-id>` label remains supported and is stored on new Jira tickets.
 
-The application does not use ticket title similarity as evidence. It reuses exactly one verified match; multiple matches remain blocked until manual review. Conflicting ledger and Jira mappings are not overwritten.
+The application does not use ticket title similarity as evidence. It reuses exactly one verified match; multiple matches remain blocked until manual review. Conflicting ledger and Jira mappings are not overwritten. If an existing issue has no durable marker, an operator can record its verified association in `jira_associations` to block duplicate creation.
 
 The scan checks every issue visible to the configured Jira account and may take longer in large projects. An incomplete or malformed response blocks creation and reuse. Jira permissions, search-index delays, unmarked issues, and concurrent external writers can still hide an association; review access and coordinate writers before enabling creation.
 

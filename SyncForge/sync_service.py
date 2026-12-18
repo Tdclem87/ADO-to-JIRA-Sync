@@ -329,6 +329,66 @@ def _get_ledger_event(source_org, work_item_id, event_type, source_id, jira_issu
     )
 
 
+def _preserve_revision_timestamp(field_update, source_org, jira_issue_key):
+    source_date = field_update.get("source_changed_date")
+    state_change = field_update.get("state_change")
+    work_item_id = field_update["work_item_id"]
+    prefix = jira_issue_key.rpartition("-")[0]
+    mapping = None
+    prepared_timestamp = None
+    if not source_date:
+        mapping = RUNTIME.ledger.get_created_issue(source_org, work_item_id, prefix)
+        if mapping and mapping["jira_issue_key"].casefold() == jira_issue_key.casefold():
+            prepared_timestamp = RUNTIME.ledger.get_prepared_revision_timestamp(
+                source_org, work_item_id, prefix, field_update["revision"]
+            )
+        source_date = prepared_timestamp
+    if not source_date or (
+        source_date == field_update["changed_date"]
+        and not field_update.get("open_ended_revised_date")
+        and not prepared_timestamp
+    ):
+        return
+    sources = []
+    if state_change:
+        sources.append(("state", f"{state_change['new_value']}:{source_date}"))
+    if field_update["fields"]:
+        sources.append(("fields", str(field_update["revision"])))
+    if not sources:
+        return
+    _, mappings = RUNTIME.ledger.get_issue_group_history(jira_issue_key)
+    verified = []
+    for event_type, source_id in sources:
+        event = _get_ledger_event(source_org, work_item_id, event_type, source_id, jira_issue_key)
+        event_source = (event.get("details", {}).get("source") or {}) if event else {}
+        found = bool(event) if event_type == "state" else event_source.get("changed_date") == source_date
+        if not found:
+            found = any(
+                mapping["event_type"] == event_type
+                and mapping["source_id"] == source_id
+                and str(mapping["work_item_id"]) == str(work_item_id)
+                and mapping["source_org"].rstrip("/").casefold() == source_org.rstrip("/").casefold()
+                and json.loads(mapping["details_json"]).get("timestamp") == source_date
+                for mapping in mappings
+            )
+        verified.append(found)
+    if mapping is None:
+        mapping = RUNTIME.ledger.get_created_issue(source_org, work_item_id, prefix)
+    if mapping and mapping["jira_issue_key"].casefold() == jira_issue_key.casefold():
+        if prepared_timestamp is None:
+            prepared_timestamp = RUNTIME.ledger.get_prepared_revision_timestamp(
+                source_org, work_item_id, prefix, field_update["revision"]
+            )
+        prepared = prepared_timestamp == source_date
+        if prepared and not all(verified):
+            raise RuntimeError(
+                f"ADO work item {work_item_id} revision {field_update['revision']} "
+                "has an unverified prior update; review Jira before retrying."
+            )
+    if any(verified):
+        field_update["changed_date"] = source_date
+
+
 def _complete_ledger_event(
     source_org,
     work_item_id,
@@ -1363,6 +1423,7 @@ def _create_or_reuse_jira_issue(
     approved=False,
     ado_project=None,
     unattended=False,
+    prepared_source=None,
 ):
     if unattended and not (approved or preview_only):
         raise RuntimeError("Unattended ticket creation requires prior approval.")
@@ -1715,10 +1776,7 @@ def _create_or_reuse_jira_issue(
         source_url,
         candidates=[],
     )
-    if preview_only:
-        print("Preview only: no Jira ticket or ADO/Jira updates were written.")
-        return "CREATION_PREVIEW", False
-    if not approved and not _confirm_jira_issue_creation():
+    if not preview_only and not approved and not _confirm_jira_issue_creation():
         update_run_state(
             "cancelled",
             reason="User declined Jira ticket creation.",
@@ -1736,6 +1794,48 @@ def _create_or_reuse_jira_issue(
         )
         print("Jira ticket creation cancelled; no ticket was created.")
         return None, False
+
+    revision = getattr(ado_work_item, "rev", None)
+    if revision is None:
+        revision = ado_fields.get("System.Rev")
+    try:
+        revision = int(revision)
+        if revision < 1:
+            raise ValueError("invalid revision")
+    except (TypeError, ValueError) as error:
+        raise RuntimeError(
+            f"Cannot prepare ADO work item {work_item_id} for Jira creation: "
+            "its revision is missing or invalid."
+        ) from error
+    prepared_updates = {}
+    if revision > 1:
+        pat = get_required_environment_variable(f"AZDO_{prefix.upper()}_PAT")
+        prepared_updates = {
+            number: ado_client.get_work_item_field_update(source_org, int(work_item_id), number, pat)
+            for number in range(2, revision + 1)
+        }
+        group_updates(
+            [], [], [update for update in prepared_updates.values() if update],
+            [], source_org, prefix, RUNTIME.config.update_grouping or {},
+        )
+    if prepared_source is not None:
+        prepared_source.update({
+            "revision": revision,
+            "changed_date": ado_fields.get("System.ChangedDate"),
+            "field_updates": prepared_updates,
+        })
+    if preview_only:
+        print("Preview only: no Jira ticket or ADO/Jira updates were written.")
+        return "CREATION_PREVIEW", False
+
+    for update in prepared_updates.values():
+        if update and update.get("open_ended_revised_date"):
+            _record_decision(
+                "CREATION_PENDING", "creation_revision_timestamp", "prepared",
+                source_org=source_org, work_item_id=work_item_id,
+                source_id=update["revision"], target_id=prefix,
+                details={"changed_date": update["changed_date"]},
+            )
 
     if not RUNTIME.ledger.try_begin_creation(
         source_org, ado_project, work_item_id, prefix, label,
@@ -2272,6 +2372,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
     jira_api_token = get_required_environment_variable("JIRA_API_TOKEN")
     LOGGER.info("Validated Jira project prefix %s.", jira_prefix)
 
+    prepared_source = {}
     if creating_issue:
         work_item_id = work_item_inputs[0]
         jira_issue_key, reused_issue = _create_or_reuse_jira_issue(
@@ -2281,6 +2382,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             preview_only=preview_only,
             approved=approved,
             unattended=unattended,
+            prepared_source=prepared_source,
         )
         if preview_only:
             return {
@@ -2450,9 +2552,12 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             revision = getattr(ado_work_item, "rev", None)
             if revision is None:
                 revision = (getattr(ado_work_item, "fields", {}) or {}).get("System.Rev")
+            if created_issue:
+                revision = prepared_source["revision"]
             latest_revision = int(revision or 0)
             work_item["observed_revision"] = latest_revision
             work_item["observed_changed_date"] = (
+                prepared_source["changed_date"] if created_issue else
                 (getattr(ado_work_item, "fields", {}) or {}).get("System.ChangedDate")
             )
             missing_comment_events = RUNTIME.ledger.get_comment_events_with_missing_targets(
@@ -2527,12 +2632,15 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                     )
                     continue
                 try:
-                    field_update = ado_client.get_work_item_field_update(
-                        work_item["organization_url"],
-                        work_item_id,
-                        field_revision,
-                        work_item["pat"],
-                    )
+                    if created_issue:
+                        field_update = prepared_source["field_updates"][field_revision]
+                    else:
+                        field_update = ado_client.get_work_item_field_update(
+                            work_item["organization_url"],
+                            work_item_id,
+                            field_revision,
+                            work_item["pat"],
+                        )
                 except Exception as error:
                     if not preview_only:
                         _complete_ledger_event(
@@ -2556,6 +2664,10 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                     )
                     raise
                 if field_update:
+                    if not created_issue:
+                        _preserve_revision_timestamp(
+                            field_update, work_item["organization_url"], jira_issue_key,
+                        )
                     if field_update["fields"]:
                         work_item_field_updates.append(field_update)
                     else:

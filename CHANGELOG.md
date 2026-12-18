@@ -43,6 +43,11 @@ Notable user-visible changes are recorded here for each release.
   retain unresolved claims for review after uncertain outcomes.
 - Queue rule documentation clarifies how to include project-specific terminal
   states such as `Deployed` without dropping the existing exclusions.
+- Open-ended ADO revision timestamps use the revision's actual changed date;
+  unverifiable dates block Jira creation before any issue is created. Creation
+  preflights and reuses a fixed revision snapshot for grouped updates.
+  Superseded revisions retain verified timestamps, and uncertain retries
+  require review instead of risking duplicate updates.
 
 ### Security
 

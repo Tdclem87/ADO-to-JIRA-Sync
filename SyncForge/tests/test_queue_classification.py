@@ -762,6 +762,185 @@ class QueueClassificationTests(unittest.TestCase):
             with self.subTest(entries=entries), self.assertRaises(ValueError):
                 config.validate_jira_associations("MBSD", entries)
 
+    def test_confirmed_onsd_association_blocks_duplicate_creation(self):
+        self.configs = {"ONSD": {
+            "organization_url": self.org,
+            "jira_issue_type_mappings": {"Bug": "Incident"},
+            "jira_associations": [{
+                "project": "IRP Modernization",
+                "work_item_id": 195512,
+                "jira_issue_keys": ["ONSD-1582"],
+            }],
+        }}
+        self.rules["rules"][0].update({
+            "organization_prefix": "ONSD", "project": "IRP Modernization",
+        })
+        with patch.dict(os.environ, {"AZDO_ONSD_PAT": "test-token"}):
+            candidate = self.discover({195512: self.item(195512)})["candidates"][0]
+        self.assertEqual(candidate["classification"], "TRACKED_UPDATE")
+        self.assertEqual(candidate["jira_issue_keys"], ["ONSD-1582"])
+        with patch.object(sync_service.RUNTIME, "config", Mock(ado_configs=self.configs)):
+            with patch.object(sync_service.jira_client, "create_jira_issue") as create:
+                with self.assertRaisesRegex(RuntimeError, "approved Jira associations"):
+                    sync_service._create_or_reuse_jira_issue("ONSD", 195512, "unused")
+        create.assert_not_called()
+
+    def test_creation_blocks_unverifiable_open_ended_revision(self):
+        runtime_config = Mock(ado_configs=self.configs, update_grouping={"enabled": True})
+        item = Mock()
+        item.rev = 2
+        item.fields = {"System.WorkItemType": "Bug", "System.Title": "Test issue"}
+        response = Mock()
+        response.json.return_value = {
+            "rev": 2, "revisedDate": "9999-01-01T00:00:00Z",
+            "fields": {"System.State": {"oldValue": "New", "newValue": "Active"}},
+        }
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            session = stack.enter_context(patch.object(sync_service.RUNTIME, "session"))
+            session.get.return_value = response
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "find_jira_issues_by_authoritative_reference", return_value=[]
+            ))
+            stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=(None, None, item)))
+            stack.enter_context(patch.object(sync_service, "_resolve_jira_issue_type", return_value={"id": "1", "name": "Task"}))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_create_field_metadata",
+                return_value=[{"fieldId": "summary", "required": True}],
+            ))
+            create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue"))
+            for source_date in (None, "2026-06-24", "9999-01-01T00:00:00Z"):
+                with self.subTest(source_date=source_date):
+                    if source_date is not None:
+                        response.json.return_value["fields"]["System.ChangedDate"] = {"newValue": source_date}
+                    with self.assertRaisesRegex(RuntimeError, "no valid source changed date"):
+                        sync_service._create_or_reuse_jira_issue("SUP", 188526, "token", approved=True)
+        create.assert_not_called()
+        self.assertIsNone(self.ledger.get_creation_claim(self.org, "SUP", 188526, "SUP"))
+
+    def test_creation_uses_preflight_revision_snapshot_after_ado_advances(self):
+        runtime_config = Mock(
+            ado_configs=self.configs, update_grouping={"enabled": True},
+            failure_mode="continue",
+        )
+        item = Mock()
+        item.rev = 2
+        item.fields = {
+            "System.WorkItemType": "Bug", "System.Title": "Test issue",
+            "System.ChangedDate": "2026-06-24T15:46:59.607Z",
+        }
+        later_item = Mock()
+        later_item.rev = 3
+        later_item.fields = dict(item.fields, **{"System.ChangedDate": "2026-06-25T00:00:00Z"})
+        later_item._links.additional_properties = {
+            "workItemComments": {"href": "https://example.invalid"}
+        }
+        response = Mock()
+        response.json.return_value = {
+            "rev": 2, "revisedDate": "9999-01-01T00:00:00Z",
+            "fields": {
+                "System.ChangedDate": {"newValue": "2026-06-24T15:46:59.607Z"},
+                "System.State": {"oldValue": "New", "newValue": "Active"},
+                "System.Reason": {"oldValue": "New", "newValue": "In progress"},
+            },
+        }
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            session = stack.enter_context(patch.object(sync_service.RUNTIME, "session"))
+            session.get.return_value = response
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "find_jira_issues_by_authoritative_reference", return_value=[]
+            ))
+            get_issue = stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_data", return_value=("Item", [], [])
+            ))
+            create = stack.enter_context(patch.object(
+                sync_service.jira_client, "create_jira_issue", return_value="SUP-188526"
+            ))
+            stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=(None, None, item)))
+            stack.enter_context(patch.object(sync_service, "_resolve_jira_issue_type", return_value={"id": "1", "name": "Task"}))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_create_field_metadata",
+                return_value=[{"fieldId": "summary", "required": True}],
+            ))
+            connection = stack.enter_context(patch.object(sync_service, "Connection"))
+            connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = later_item
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=[]))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            post = stack.enter_context(patch.object(
+                sync_service, "_post_or_reconcile_comment", return_value=({"id": "jira-1"}, "posted"),
+            ))
+            result = sync_service._run_sync_once(
+                {"mode": "bulk_create", "prefix": "SUP", "work_item_ids": ["188526"]},
+                approved=True, unattended=True,
+            )
+            self.assertEqual(result["summary"]["failure_count"], 0)
+            create.assert_called_once()
+            post.assert_called_once()
+            session.get.assert_called_once()
+            tracked = self.ledger.get_synchronized_work_items(self.org, "SUP")
+            self.assertEqual(tracked[0]["watermark"]["revision"], 2)
+
+            first_body = post.call_args.args[2]
+            get_issue.return_value = ("Item", [], [{"id": "jira-1", "body": first_body}])
+            revised_response = Mock()
+            revised_response.json.return_value = {
+                **response.json.return_value,
+                "revisedDate": "2026-06-25T00:00:00Z",
+            }
+            next_response = Mock()
+            next_response.json.return_value = {"rev": 3, "fields": {}}
+            session.get.side_effect = [revised_response, next_response]
+            result = sync_service._run_sync_once(
+                {"mode": "sync", "jira_issue_key": "SUP-188526", "work_item_ids": ["188526"]},
+                approved=True, unattended=True,
+            )
+            self.assertEqual(result["summary"]["failure_count"], 0)
+            post.assert_called_once()
+            tracked = self.ledger.get_synchronized_work_items(self.org, "SUP")
+            self.assertEqual(tracked[0]["watermark"]["revision"], 3)
+
+            self.ledger.connection.execute("DELETE FROM event_comment_mappings")
+            self.ledger.connection.execute("DELETE FROM grouped_comments")
+            self.ledger.connection.execute(
+                "DELETE FROM sync_events WHERE event_type IN ('fields', 'state')"
+            )
+            self.ledger.connection.commit()
+            session.get.side_effect = [revised_response, next_response]
+            result = sync_service._run_sync_once(
+                {"mode": "sync", "jira_issue_key": "SUP-188526", "work_item_ids": ["188526"]},
+                approved=True, unattended=True,
+            )
+            self.assertGreater(result["summary"]["failure_count"], 0)
+            post.assert_called_once()
+            missing_source_response = Mock()
+            missing_source_response.json.return_value = {
+                **revised_response.json.return_value,
+                "fields": {
+                    key: value for key, value in revised_response.json.return_value["fields"].items()
+                    if key != "System.ChangedDate"
+                },
+            }
+            session.get.side_effect = [missing_source_response, next_response]
+            result = sync_service._run_sync_once(
+                {"mode": "sync", "jira_issue_key": "SUP-188526", "work_item_ids": ["188526"]},
+                approved=True, unattended=True,
+            )
+            self.assertGreater(result["summary"]["failure_count"], 0)
+            post.assert_called_once()
+            session.get.side_effect = [response, next_response]
+            result = sync_service._run_sync_once(
+                {"mode": "sync", "jira_issue_key": "SUP-188526", "work_item_ids": ["188526"]},
+                approved=True, unattended=True,
+            )
+        self.assertGreater(result["summary"]["failure_count"], 0)
+        post.assert_called_once()
+
     def test_padded_work_item_ids_cannot_bypass_associations_or_ledger(self):
         approvals = self.approved_mbsd()
         self.assertEqual(config.parse_bulk_work_item_ids("0524142,524142"), ["524142"])
@@ -855,6 +1034,7 @@ class QueueClassificationTests(unittest.TestCase):
 
     def test_concurrent_claim_blocks_manual_and_automatic_jira_creation(self):
         item = Mock()
+        item.rev = 1
         item.fields = {"System.WorkItemType": "Bug", "System.Title": "Test"}
         for approved in (False, True):
             with self.subTest(approved=approved), ExitStack() as stack:
@@ -883,6 +1063,7 @@ class QueueClassificationTests(unittest.TestCase):
 
     def test_uncertain_manual_and_automatic_creation_cannot_retry_a_post(self):
         item = Mock()
+        item.rev = 1
         item.fields = {"System.WorkItemType": "Bug", "System.Title": "Test"}
         for approved, item_id in ((False, 101), (True, 102)):
             with self.subTest(approved=approved), ExitStack() as stack:
@@ -1509,6 +1690,7 @@ class QueueClassificationTests(unittest.TestCase):
             connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
             stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=[]))
             stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_field_update", return_value=None))
             stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
             preview = sync_service.run_unattended_monitor(preview_only=True, allow_jira_writes=True)
             create.assert_not_called()

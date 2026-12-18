@@ -1447,6 +1447,7 @@ class ConfigurationSetupTests(unittest.TestCase):
         ledger = Mock()
         ledger.get_created_issue.return_value = None
         ado_work_item = Mock()
+        ado_work_item.rev = 1
         ado_work_item.fields = {
             "System.WorkItemType": "PBI",
             "System.Title": "MPI Registration",
@@ -1910,6 +1911,7 @@ class ConfigurationSetupTests(unittest.TestCase):
             "marker": "ado-mbsd-510628",
         }
         ado_work_item = Mock()
+        ado_work_item.rev = 1
         ado_work_item.fields = {
             "System.WorkItemType": "PBI",
             "System.Title": "MPI Registration",
@@ -2374,6 +2376,7 @@ class JiraCreateMappingTests(unittest.TestCase):
     def create_context(self):
         self.stack.enter_context(patch.object(jira_client, "find_jira_issues_by_authoritative_reference", return_value=[]))
         item = Mock()
+        item.rev = 1
         item.fields = {"System.WorkItemType": "Feature", "System.Title": "Test"}
         self.stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=({}, None, item)))
         return self.stack.enter_context(patch.object(jira_client, "create_jira_issue", return_value="ONSD-1"))
@@ -3748,6 +3751,29 @@ class SyncLedgerTests(unittest.TestCase):
             body,
         )
         self.assertIn("Priority: 3 → 2", body)
+
+    def test_open_ended_revision_uses_actual_changed_date_for_grouping(self):
+        response = Mock()
+        response.json.return_value = {
+            "rev": 2,
+            "revisedDate": "9999-01-01T00:00:00Z",
+            "fields": {
+                "System.ChangedDate": {"newValue": "2026-06-24T15:46:59.607Z"},
+                "System.State": {"oldValue": "New", "newValue": "Active"},
+                "System.Reason": {"oldValue": "New", "newValue": "In progress"},
+            },
+        }
+        with patch.object(sync_service.RUNTIME, "session") as session:
+            session.get.return_value = response
+            update = ado_client.get_work_item_field_update(
+                "https://ado.example/org", 188526, 2, "token"
+            )
+        self.assertEqual(update["changed_date"], "2026-06-24T15:46:59.607Z")
+        groups = update_grouper.group_updates(
+            [], [], [update], [], "https://ado.example/org", "ONSD",
+            {"window_minutes": 15},
+        )
+        self.assertEqual(groups[0]["window"], "2026-06-24T15:45:00+00:00")
 
     def test_state_change_is_taken_from_revision_with_its_author(self):
         mock_response = Mock()

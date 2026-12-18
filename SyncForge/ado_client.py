@@ -1,5 +1,6 @@
 import hashlib
 import json
+from datetime import datetime
 from urllib.parse import quote
 
 from models import RUNTIME
@@ -230,13 +231,40 @@ def get_work_item_field_update(organization_url, work_item_id, revision, pat):
             or changed_by.get("id")
             or "Unknown"
         )
+    changed_date_field = revision_fields.get("System.ChangedDate")
+    source_changed_date = (
+        changed_date_field.get("newValue")
+        if isinstance(changed_date_field, dict)
+        else None
+    )
+    changed_date = update.get("revisedDate") or "Unknown"
+    open_ended_date = (
+        isinstance(changed_date, str) and changed_date.startswith("9999-01-01T00:00:00")
+    )
+    if open_ended_date:
+        changed_date = source_changed_date
+        try:
+            if not isinstance(changed_date, str) or "T" not in changed_date:
+                raise ValueError("missing timestamp")
+            parsed_date = datetime.fromisoformat(changed_date.replace("Z", "+00:00"))
+            if parsed_date.year == 9999 or parsed_date.utcoffset() is None:
+                raise ValueError("open-ended or timezone-free timestamp")
+        except (OverflowError, ValueError) as error:
+            raise RuntimeError(
+                f"ADO work item {work_item_id} revision {revision} has an open-ended "
+                "revisedDate but no valid source changed date; manual review is required."
+            ) from error
     result = {
         "work_item_id": work_item_id,
         "revision": update.get("rev") or revision,
         "changed_by": changed_by,
-        "changed_date": update.get("revisedDate") or "Unknown",
+        "changed_date": changed_date,
         "fields": changed_fields,
     }
+    if isinstance(source_changed_date, str):
+        result["source_changed_date"] = source_changed_date
+    if open_ended_date:
+        result["open_ended_revised_date"] = True
     if state_change:
         result["state_change"] = state_change
     return result

@@ -980,6 +980,20 @@ class SyncLedger:
         )
         self.connection.commit()
 
+    def get_prepared_revision_timestamp(self, source_org, work_item_id, project_key, revision):
+        row = self.connection.execute(
+            """
+            SELECT details_json FROM sync_decisions
+            WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')
+              AND work_item_id = ? AND lower(target_id) = lower(?)
+              AND event_type = 'creation_revision_timestamp'
+              AND source_id = ? AND decision = 'prepared'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (source_org, str(work_item_id), project_key, str(revision)),
+        ).fetchone()
+        return json.loads(row["details_json"]).get("changed_date") if row else None
+
     def get_field_revisions_to_check(
         self, source_org, work_item_id, jira_issue_key, latest_revision
     ):
