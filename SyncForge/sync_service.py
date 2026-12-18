@@ -40,6 +40,7 @@ from config import (
 )
 from models import RUNTIME
 from network import call_with_retry
+from redaction import redact_content, redact_field, redact_text, redact_value
 from transforms import (
     ado_image_attachment_identity,
     comment_timestamp_sort_key,
@@ -282,6 +283,8 @@ def _comment_source_id(comment):
     source_id = comment.get("CommentId")
     if source_id:
         return str(source_id)
+    if comment.get("SourceId"):
+        return comment["SourceId"]
     identity = "\n".join(
         [
             comment.get("CommentCreatedDate", ""),
@@ -530,6 +533,7 @@ def _reconcile_group_inputs(
     history, mappings = RUNTIME.ledger.get_issue_group_history(jira_issue_key)
     evidence = {}
     prior_comment_text = {}
+    prior_comment_fingerprints = {}
     failed_events = set()
     latest_events = set()
     resolutions = {}
@@ -567,6 +571,10 @@ def _reconcile_group_inputs(
                     str(item["work_item_id"]), str(event["source_id"]),
                 )
                 prior_comment_text.setdefault(identity, set()).add(source["CommentText"])
+                if source.get("ContentFingerprint"):
+                    prior_comment_fingerprints.setdefault(identity, set()).add(
+                        source["ContentFingerprint"]
+                    )
     for group in history:
         normalized_marker = group["marker"].replace("ADO_TO_JIRA_GROUP:", "SYNCFORGE_GROUP:")
         recorded_markers.add(normalized_marker)
@@ -667,6 +675,19 @@ def _reconcile_group_inputs(
             str(comment["WorkItemId"]), source_id,
         )
         previous_text = prior_comment_text.get(identity, set())
+        previous_fingerprints = prior_comment_fingerprints.get(identity, set())
+        if previous_fingerprints and comment.get("ContentFingerprint") not in previous_fingerprints:
+            raise RuntimeError(
+                f"A previously synchronized ADO comment on item {comment['WorkItemId']} "
+                "has changed; manual review is required."
+            )
+        if previous_text and not previous_fingerprints and any(
+            "[REDACTED]" in text for text in previous_text
+        ):
+            raise RuntimeError(
+                f"A previously synchronized ADO comment on item {comment['WorkItemId']} "
+                "has a redacted legacy snapshot; manual review is required."
+            )
         if previous_text and comment["CommentText"] not in previous_text:
             raise RuntimeError(
                 f"A previously synchronized ADO comment on item {comment['WorkItemId']} "
@@ -780,6 +801,7 @@ def _post_or_reconcile_comment(
 
 
 def _record_failure(failures, message, jira_issue_key, event_type, **source):
+    message = redact_text(message)
     failures.append(message)
     RUNTIME.run_state["failure_details"] = list(failures)
     _record_decision(
@@ -821,9 +843,9 @@ def _format_ado_retrieval_error(work_item, error):
             f"or lacking Work Items read permission. "
             f"Refer to README.md under \"Update an expired Azure DevOps PAT\" "
             f"for steps to create and save a replacement, then restart the launcher. "
-            f"Original error: {original_message}"
+            f"Error type: {type(error).__name__}"
         )
-    return f"ADO work item {work_item_id}: {original_message}"
+    return f"ADO work item {work_item_id}: retrieval failed ({type(error).__name__})."
 
 
 def _record_issue_creation_decision(
@@ -856,9 +878,14 @@ def _get_required_jira_field_errors(error):
     if not isinstance(payload, dict) or not isinstance(payload.get("errors"), dict):
         return {}
     return {
-        field_id: message
+        field_id: "Jira reports this field is required."
         for field_id, message in payload["errors"].items()
-        if isinstance(message, str) and re.search(r"\brequired\b", message, re.I)
+        if (
+            isinstance(field_id, str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,99}", field_id)
+            and isinstance(message, str)
+            and re.search(r"\brequired\b", message, re.I)
+        )
     }
 
 
@@ -1096,7 +1123,7 @@ def _create_jira_issue_with_required_fields(
                     "Jira requires additional create fields "
                     f"({', '.join(required_errors)}); configure Jira so these "
                     "fields have defaults before running unattended."
-                ) from error
+                ) from None
             metadata = jira_client.get_jira_issue_create_field_metadata(
                 project_key,
                 issue_type_id,
@@ -1114,7 +1141,7 @@ def _create_jira_issue_with_required_fields(
                     raise RuntimeError(
                         f"Jira rejected the selected value for required field {field_id}: "
                         f"{error_message}"
-                    ) from error
+                    ) from None
                 field_metadata = _find_jira_field_metadata(field_id, metadata)
                 if field_metadata is None:
                     print_error(
@@ -1124,7 +1151,7 @@ def _create_jira_issue_with_required_fields(
                     raise RuntimeError(
                         f"Jira requires {field_id}, but its create-field metadata "
                         "was unavailable."
-                    ) from error
+                    ) from None
                 field_metadata.setdefault("fieldId", field_id)
                 try:
                     resolved_field_id, field_value = _prompt_for_required_jira_field(
@@ -1163,7 +1190,7 @@ def _get_ado_work_item(prefix, work_item_id):
             tracking_client.get_work_item, work_item["work_item_id"]
         )
     except Exception as error:
-        raise RuntimeError(_format_ado_retrieval_error(work_item, error)) from error
+        raise RuntimeError(_format_ado_retrieval_error(work_item, error)) from None
 
 
 def _available_jira_issue_types(prefix, jira_api_token):
@@ -1385,7 +1412,7 @@ def _build_jira_issue_description(prefix, work_item_id, ado_fields):
         if field_reference_name in seen_fields:
             continue
         seen_fields.add(field_reference_name)
-        value = ado_fields.get(field_reference_name)
+        value = redact_field(field_reference_name, ado_fields.get(field_reference_name))
         plain_value = remove_html_formatting(str(value)) if value else ""
         field_content = ado_html_to_jira_adf_content(
             value, image_organization_url=RUNTIME.config.ado_configs[prefix]["organization_url"],
@@ -1457,11 +1484,12 @@ def _create_or_reuse_jira_issue(
             RUNTIME.ledger.record_matching_decision(
                 RUNTIME.run_id, source_org, ado_project, work_item_id,
                 None, "matching_failure", source_url, candidates=[],
-                details={"error": str(error)},
+                details={"error": type(error).__name__},
             )
             raise RuntimeError(
-                f"Could not verify an existing Jira ticket for ADO work item {work_item_id}: {error}"
-            ) from error
+                f"Could not verify an existing Jira ticket for ADO work item {work_item_id} "
+                f"({type(error).__name__})."
+            ) from None
 
     ledger_mapping = RUNTIME.ledger.get_created_issue(
         source_org, work_item_id, prefix
@@ -1733,9 +1761,7 @@ def _create_or_reuse_jira_issue(
         defaults = _jira_mapping_defaults(prefix, ado_work_item_type.strip(), issue_type["name"])
         approved_defaults = _validate_jira_create_fields(metadata, defaults)
     except (requests.RequestException, RuntimeError, ValueError) as error:
-        message = str(error) if isinstance(error, RuntimeError) else (
-            f"Jira metadata retrieval failed ({type(error).__name__}); manual review is required."
-        )
+        message = f"Jira creation validation failed ({type(error).__name__}); manual review is required."
         review_details = {"reason": message, "ado_type": ado_work_item_type,
                           "fields": _metadata_review_details(metadata, defaults)}
         if isinstance(error, JiraCreateReview):
@@ -1745,14 +1771,14 @@ def _create_or_reuse_jira_issue(
             source_org=source_org, work_item_id=work_item_id, source_id=work_item_id,
             details=review_details,
         )
-        raise JiraCreateReview(message) from error
+        raise JiraCreateReview(message) from None
     _record_decision(
         "CREATION_PENDING", "jira_create_validation", "validated",
         source_org=source_org, work_item_id=work_item_id, source_id=work_item_id,
         details={"ado_type": ado_work_item_type, "jira_type": issue_type["name"],
                  "approved_fields": sorted(approved_defaults)},
     )
-    summary = f"{ado_work_item_type.strip()} {work_item_id} - {title.strip()}"
+    summary = redact_text(f"{ado_work_item_type.strip()} {work_item_id} - {title.strip()}")
     description, description_preview = _build_jira_issue_description(
         prefix,
         work_item_id,
@@ -1880,8 +1906,8 @@ def _create_or_reuse_jira_issue(
         )
         raise RuntimeError(
             f"Jira ticket {jira_issue_key} was created, but the local ledger "
-            f"mapping could not be saved: {ledger_error}"
-        ) from ledger_error
+            f"mapping could not be saved ({type(ledger_error).__name__})."
+        ) from None
     RUNTIME.ledger.set_creation_claim(
         source_org,
         ado_project,
@@ -1921,9 +1947,9 @@ def write_comments_csv(comments):
             "CommentText",
             "PlainText",
         ]
-        writer = csv.DictWriter(output_file, fieldnames=fieldnames)
+        writer = csv.DictWriter(output_file, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
-        writer.writerows(comments)
+        writer.writerows(redact_value(comments))
 
 
 def _run_bulk_sync(prefix, work_item_ids):
@@ -1955,11 +1981,11 @@ def _run_bulk_sync(prefix, work_item_ids):
                     "work_item_id": work_item_id,
                     "preview": True,
                     "failed": True,
-                    "error": str(error),
+                    "error": type(error).__name__,
                 }
             )
             LOGGER.exception("Bulk preview failed for ADO work item %s.", work_item_id)
-            print_error(f"Preview failed for ADO {work_item_id}: {error}")
+            print_error(f"Preview failed for ADO {work_item_id} ({type(error).__name__}).")
 
     while True:
         action = get_prompt_input(
@@ -2034,11 +2060,11 @@ def _run_bulk_sync(prefix, work_item_ids):
                 {
                     "work_item_id": work_item_id,
                     "failed": True,
-                    "error": str(error),
+                    "error": type(error).__name__,
                 }
             )
             LOGGER.exception("Bulk synchronization failed for ADO work item %s.", work_item_id)
-            print_error(f"Failed ADO work item {work_item_id}: {error}")
+            print_error(f"Failed ADO work item {work_item_id} ({type(error).__name__}).")
 
     summary = summarize_bulk_results(work_item_ids, results)
     print("\nBulk synchronization summary")
@@ -2415,7 +2441,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             jira_issue_key, jira_api_token
         )
     except requests.RequestException as error:
-        raise RuntimeError(f"Could not read Jira issue {jira_issue_key}: {error}") from error
+        raise RuntimeError(f"Could not read Jira issue {jira_issue_key} ({type(error).__name__}).") from None
 
     jira_comment_ids = {
         str(comment["id"]) for comment in jira_comments if comment.get("id")
@@ -2489,15 +2515,37 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 work_item["comment_fingerprints"] = ado_client.comment_fingerprints(ado_comments)
             for comment in ado_comments:
                 raw_text = comment.get("text", "")
+                author = get_comment_author(comment)
+                raw_plain_text = remove_html_formatting(raw_text)
+                source_id = _comment_source_id({
+                    "CommentId": comment.get("id", ""),
+                    "CommentCreatedDate": comment.get("createdDate", ""),
+                    "CommentCreatedBy": author,
+                    "PlainText": raw_plain_text,
+                })
+                comment_attachments = get_comment_attachment_urls(
+                    raw_text, work_item["organization_url"]
+                )
+                if comment_attachments or re.search(r"(?i)<\s*img\b|/attachments/", raw_text):
+                    _record_failure(
+                        failures,
+                        f"ADO work item {work_item_id} has a comment attachment blocked "
+                        "for manual review; its contents cannot be safely inspected.",
+                        jira_issue_key, "attachment",
+                        source_org=work_item["organization_url"], work_item_id=work_item_id,
+                    )
+                safe_text = redact_content(raw_text)
                 comments.append(
                     {
                         "WorkItemId": work_item_id,
                         "ADO": work_item["prefix"],
                         "CommentId": comment.get("id", ""),
                         "CommentCreatedDate": comment.get("createdDate", ""),
-                        "CommentCreatedBy": get_comment_author(comment),
-                        "CommentText": raw_text,
-                        "PlainText": remove_html_formatting(raw_text),
+                        "CommentCreatedBy": redact_text(author),
+                        "CommentText": safe_text,
+                        "PlainText": redact_text(remove_html_formatting(safe_text)),
+                        "SourceId": source_id,
+                        "ContentFingerprint": hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
                     }
                 )
             ado_attachments = ado_client.get_work_item_attachments(
@@ -2536,14 +2584,24 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                     else:
                         image["description_image"] = True
                         ado_attachments.append({**image, "work_item_id": work_item_id})
-                if unsupported_images:
-                    _record_failure(
-                        failures,
-                        f"ADO work item {work_item_id} has {unsupported_images} unsupported "
-                        "or missing description image reference(s); manual review is required.",
-                        jira_issue_key, "description_image",
-                        source_org=work_item["organization_url"], work_item_id=work_item_id,
-                    )
+            if unsupported_images:
+                _record_failure(
+                    failures,
+                    f"ADO work item {work_item_id} has {unsupported_images} unsupported "
+                    "or missing description image reference(s); manual review is required.",
+                    jira_issue_key, "description_image",
+                    source_org=work_item["organization_url"], work_item_id=work_item_id,
+                )
+            if ado_attachments or description_images:
+                _record_failure(
+                    failures,
+                    f"ADO work item {work_item_id} has attachment(s) blocked for manual "
+                    "review; their contents cannot be safely inspected.",
+                    jira_issue_key, "attachment",
+                    source_org=work_item["organization_url"], work_item_id=work_item_id,
+                )
+                ado_attachments = []
+                work_item.pop("description_images", None)
             for attachment in ado_attachments:
                 attachment["ado"] = work_item["prefix"]
                 attachment["organization_url"] = work_item["organization_url"]
@@ -2650,7 +2708,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                             source_id,
                             jira_issue_key,
                             "failed",
-                            details={"error": str(error), "revision": field_revision},
+                            details={"error": type(error).__name__, "revision": field_revision},
                             source_data={"revision": field_revision},
                         )
                     _record_decision(
@@ -2660,10 +2718,11 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                         source_org=work_item["organization_url"],
                         work_item_id=work_item_id,
                         source_id=source_id,
-                        details={"error": str(error), "revision": field_revision},
+                        details={"error": type(error).__name__, "revision": field_revision},
                     )
                     raise
                 if field_update:
+                    field_update = redact_value(field_update)
                     if not created_issue:
                         _preserve_revision_timestamp(
                             field_update, work_item["organization_url"], jira_issue_key,
@@ -3286,12 +3345,12 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                     attachment["url"],
                     jira_issue_key,
                     "failed",
-                    details={"error": str(error)},
+                    details={"error": type(error).__name__},
                     source_data=_attachment_source_record(attachment),
                 )
             _record_failure(
                 failures,
-                f"Attachment {attachment['name']}: {error}",
+                f"Attachment transfer failed ({type(error).__name__}).",
                 jira_issue_key,
                 "attachment",
                 source_org=attachment["organization_url"],
@@ -3452,14 +3511,14 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                         "failed",
                         details={
                             "source_events": group["events"],
-                            "error": str(error),
+                            "error": type(error).__name__,
                         },
                         run_id=RUNTIME.run_id,
                     )
                     _record_failure(
                         failures,
                         f"Grouped update for ADO work item "
-                        f"{group['work_item_id']}: {error}",
+                        f"{group['work_item_id']}: {type(error).__name__}",
                         jira_issue_key,
                         "grouped_update",
                         source_org=group["source_org"],
@@ -3577,7 +3636,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                     )
                     _record_failure(
                         failures,
-                        f"Comment attachments for {comment['CommentCreatedBy']}: {error}",
+                        f"Comment attachments failed ({type(error).__name__}).",
                         jira_issue_key,
                         "comment_attachments",
                         source_org=source_org,
@@ -3643,12 +3702,12 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 source_id,
                 jira_issue_key,
                 "failed",
-                details={"error": str(error)},
+                details={"error": type(error).__name__},
                 source_data=comment,
             )
             _record_failure(
                 failures,
-                f"Jira comment post failed for {comment['CommentCreatedBy']}: {error}",
+                f"Jira comment post failed ({type(error).__name__}).",
                 jira_issue_key,
                 "comment",
                 source_org=source_org,
@@ -3787,12 +3846,12 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 source_id,
                 jira_issue_key,
                 "failed",
-                details={"error": str(error)},
+                details={"error": type(error).__name__},
                 source_data=work_item_status,
             )
             _record_failure(
                 failures,
-                f"Status for work item {work_item_status['work_item_id']}: {error}",
+                f"Status for work item {work_item_status['work_item_id']}: {type(error).__name__}",
                 jira_issue_key,
                 "state",
                 source_org=source_org,
@@ -3938,12 +3997,12 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 source_id,
                 jira_issue_key,
                 "failed",
-                details={"error": str(error)},
+                details={"error": type(error).__name__},
                 source_data=field_update,
             )
             _record_failure(
                 failures,
-                f"Field updates for work item {field_update['work_item_id']}: {error}",
+                f"Field updates for work item {field_update['work_item_id']}: {type(error).__name__}",
                 jira_issue_key,
                 "fields",
                 source_org=source_org,
@@ -4015,7 +4074,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
         except Exception as error:
             _record_failure(
                 failures,
-                f"Could not post oversized attachment links: {error}",
+                f"Could not post oversized attachment links ({type(error).__name__}).",
                 jira_issue_key,
                 "attachment_links",
                 source_id=fallback_source_id,
@@ -4403,7 +4462,7 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
                 event_type="unattended_item",
                 source_id=work_item_id,
                 decision="failed",
-                details={"error": str(error)},
+                details={"error": type(error).__name__},
             )
         record_controlled("processing")
     record_controlled("completed_with_errors" if failed else "completed")

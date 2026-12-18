@@ -309,7 +309,7 @@ def main(argv=None):
         print("\nRun interrupted.", file=sys.stderr)
         exit_code = 130
     except BaseException as error:
-        message = str(error) or type(error).__name__
+        message = f"Run failed ({type(error).__name__}); details omitted for privacy."
         details = [message]
         try:
             RUNTIME.ledger.record_decision(
@@ -336,7 +336,7 @@ def main(argv=None):
         except OSError:
             RUNTIME.logger.exception("Could not update the failed run state.")
         category = "Unrecoverable application exception"
-        lower_error = message.casefold()
+        lower_error = str(error).casefold()
         if "authentication" in lower_error or "unauthorized" in lower_error:
             category = "Authentication failure"
         elif "discovery" in lower_error or "incomplete" in lower_error:
@@ -345,7 +345,7 @@ def main(argv=None):
             category = "Configuration error"
         _notify_run_failure(category, details)
         RUNTIME.logger.exception("Unattended or CLI run failed: %s", error)
-        print(f"Error: {error}", file=sys.stderr)
+        print(f"Error: {message}", file=sys.stderr)
         if not isinstance(error, Exception):
             raise
         exit_code = 1

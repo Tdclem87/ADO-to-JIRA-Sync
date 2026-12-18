@@ -4,7 +4,12 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
+from redaction import redact_value
 from transforms import normalize_ado_work_item_id
+
+
+def _safe_details(details):
+    return redact_value(details or {})
 
 
 class SyncLedger:
@@ -202,7 +207,7 @@ class SyncLedger:
                 decision,
                 authoritative_reference,
                 json.dumps(candidates or [], ensure_ascii=False),
-                json.dumps(details or {}, ensure_ascii=False, default=str),
+                json.dumps(_safe_details(details), ensure_ascii=False, default=str),
                 datetime.now(timezone.utc).isoformat(),
             ),
         )
@@ -682,7 +687,7 @@ class SyncLedger:
         if row is None:
             return None
         group = dict(row)
-        group["details"] = json.loads(group.pop("details_json"))
+        group["details"] = redact_value(json.loads(group.pop("details_json")))
         return group
 
     def get_issue_group_history(self, jira_issue_key):
@@ -692,7 +697,7 @@ class SyncLedger:
             (jira_issue_key,),
         ):
             group = dict(row)
-            group["details"] = json.loads(group.pop("details_json"))
+            group["details"] = redact_value(json.loads(group.pop("details_json")))
             groups.append(group)
         mappings = [
             dict(row) for row in self.connection.execute(
@@ -715,7 +720,7 @@ class SyncLedger:
                 (source_org, str(work_item_id), jira_issue_key),
         ):
             event = dict(row)
-            event["details"] = json.loads(event.pop("details_json"))
+            event["details"] = redact_value(json.loads(event.pop("details_json")))
             events.append(event)
         return events
 
@@ -761,7 +766,7 @@ class SyncLedger:
                 time_window,
                 status,
                 target_id,
-                json.dumps(details or {}, ensure_ascii=False, default=str),
+                json.dumps(_safe_details(details), ensure_ascii=False, default=str),
                 run_id,
                 now,
             ),
@@ -809,7 +814,7 @@ class SyncLedger:
                 group_marker,
                 status,
                 target_id,
-                json.dumps(details or {}, ensure_ascii=False, default=str),
+                json.dumps(_safe_details(details), ensure_ascii=False, default=str),
                 run_id,
                 datetime.now(timezone.utc).isoformat(),
             ),
@@ -831,7 +836,7 @@ class SyncLedger:
         if row is None:
             return None
         event = dict(row)
-        event["details"] = json.loads(event.pop("details_json"))
+        event["details"] = redact_value(json.loads(event.pop("details_json")))
         return event
 
     def get_comment_events_with_missing_targets(
@@ -856,7 +861,7 @@ class SyncLedger:
                 and str(event["target_id"]) in existing_target_ids
             ):
                 continue
-            event["details"] = json.loads(event.pop("details_json"))
+            event["details"] = redact_value(json.loads(event.pop("details_json")))
             missing_events.append(event)
         return missing_events
 
@@ -895,7 +900,7 @@ class SyncLedger:
                 jira_issue_key,
                 status,
                 target_id,
-                json.dumps(details or {}, ensure_ascii=False, default=str),
+                json.dumps(_safe_details(details), ensure_ascii=False, default=str),
                 datetime.now(timezone.utc).isoformat(),
                 run_id,
             ),
@@ -936,7 +941,7 @@ class SyncLedger:
                 """,
                 (
                     source_org, str(work_item_id), str(source_id), jira_issue_key,
-                    json.dumps({"filename": filename}), datetime.now(timezone.utc).isoformat(),
+                    json.dumps(_safe_details({"filename": filename})), datetime.now(timezone.utc).isoformat(),
                     run_id,
                 ),
             )
@@ -975,7 +980,7 @@ class SyncLedger:
                 str(source_id) if source_id is not None else None,
                 decision,
                 target_id,
-                json.dumps(details or {}, ensure_ascii=False, default=str),
+                json.dumps(_safe_details(details), ensure_ascii=False, default=str),
             ),
         )
         self.connection.commit()
@@ -1075,7 +1080,7 @@ class SyncLedger:
         decisions = []
         for row in rows:
             decision = dict(row)
-            decision["details"] = json.loads(decision.pop("details_json"))
+            decision["details"] = redact_value(json.loads(decision.pop("details_json")))
             decisions.append(decision)
 
         attachment_rows = self.connection.execute(
@@ -1092,7 +1097,7 @@ class SyncLedger:
         attachment_url_mapping = []
         for row in attachment_rows:
             attachment = dict(row)
-            details = json.loads(attachment.pop("details_json"))
+            details = redact_value(json.loads(attachment.pop("details_json")))
             attachment_url_mapping.append(
                 {
                     "source_url": attachment["source_id"],
@@ -1173,14 +1178,14 @@ class SyncLedger:
         temporary_path = export_path.with_suffix(".tmp")
         temporary_path.write_text(
             json.dumps(
-                {
+                redact_value({
                     "run_id": run_id,
                     "summary": run_summary,
                     "decisions": decisions,
                     "attachment_url_mapping": attachment_url_mapping,
                     "queue_discovery": queue_discovery,
                     "controlled_write": controlled_write,
-                },
+                }),
                 ensure_ascii=False,
                 indent=2,
             ),

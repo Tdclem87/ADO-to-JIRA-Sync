@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
 
+from redaction import redact_text
+
 
 OAUTH_SCOPE = "https://outlook.office.com/SMTP.Send"
 RECOMMENDED_ACTION = (
@@ -33,14 +35,7 @@ FAILURE_SUMMARIES = {
 def redact_sensitive(text):
     if text is None:
         return ""
-    rendered = str(text)
-    secrets = [
-        ("Authorization", r"Authorization:[^\r\n]*"),
-        ("Bearer token", r"Bearer\s+[A-Za-z0-9._~+/=-]+"),
-    ]
-    for _label, pattern in secrets:
-        rendered = re.sub(pattern, "[REDACTED]", rendered, flags=re.IGNORECASE)
-    return rendered
+    return redact_text(text)
 
 
 def validate_notification_config(configuration):
@@ -207,8 +202,7 @@ def acquire_oauth_token(environment, allow_interactive=False):
 
     if result and result.get("access_token"):
         return result["access_token"], None
-    error = result.get("error_description") or result.get("error") or "OAuth token acquisition failed"
-    return None, redact_sensitive(error)
+    return None, "OAuth token acquisition failed."
 
 
 def _smtp_auth(mechanisms):
@@ -311,19 +305,32 @@ def format_failure_message(configuration, run_id, timestamp, category, failures,
     message = EmailMessage()
     message["From"] = configuration["sender"]
     message["To"] = configuration["recipient"]
-    message["Subject"] = f"[SyncForge] Scheduled Run Failed - {category}"
-    affected_items = ", ".join(str(item) for item in (work_items or [])) or "None identified"
-    affected_keys = ", ".join(str(key) for key in (jira_keys or [])) or "None identified"
-    safe_failures = [redact_sensitive(failure) for failure in (failures or ["Unspecified run failure"])]
-    safe_audit = redact_sensitive(str(audit_path)) if audit_path else "Unavailable"
+    safe_category = category if isinstance(category, str) and category in FAILURE_SUMMARIES else "Synchronization failure"
+    message["Subject"] = f"[SyncForge] Scheduled Run Failed - {safe_category}"
+    affected_items = ", ".join(_safe_identifiers(work_items, r"[0-9]{1,20}")) or "None identified"
+    affected_keys = ", ".join(_safe_identifiers(jira_keys, r"[A-Za-z][A-Za-z0-9_]{0,49}-[0-9]{1,20}")) or "None identified"
+    safe_run_id = run_id if isinstance(run_id, str) and re.fullmatch(r"[0-9a-f]{32}", run_id) else "Unavailable"
+    safe_timestamp = "Unavailable"
+    if isinstance(timestamp, str):
+        try:
+            parsed_timestamp = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+            if parsed_timestamp.utcoffset() is not None:
+                safe_timestamp = parsed_timestamp.isoformat()
+        except ValueError:
+            pass
+    safe_audit = "Unavailable"
+    if safe_run_id != "Unavailable" and audit_path:
+        expected = f"sync-{safe_run_id}.json"
+        if Path(audit_path).name == expected:
+            safe_audit = f"audit\\{expected}"
     body = (
-        f"Run ID: {run_id}\n"
-        f"Execution timestamp: {timestamp}\n"
-        f"Failure category: {category}\n"
+        f"Run ID: {safe_run_id}\n"
+        f"Execution timestamp: {safe_timestamp}\n"
+        f"Failure category: {safe_category}\n"
         f"Affected ADO work items: {affected_items}\n"
         f"Relevant Jira issue keys: {affected_keys}\n\n"
-        "Error details:\n"
-        + "\n".join(f"- {failure}" for failure in safe_failures)
+        f"Error details: [REDACTED] ({len(failures or [])} failure(s))\n"
+        + FAILURE_SUMMARIES[safe_category]
         + "\n\nRecommended next action:\n"
         + RECOMMENDED_ACTION + "\n\n"
         f"Audit file: {safe_audit}\n"

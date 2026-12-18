@@ -425,7 +425,7 @@ class QueueMonitor:
         try:
             rules = self._normalized_rules(queue_config, ado_configs)
         except (TypeError, ValueError) as error:
-            errors = [f"Invalid queue configuration: {error}"]
+            errors = [f"Invalid queue configuration ({type(error).__name__})."]
             return {"candidates": [], "errors": errors, "checkpoints_advanced": [],
                     "summary": classification_summary([], errors)}
         candidates = {}
@@ -453,9 +453,10 @@ class QueueMonitor:
         try:
             loaded_checkpoints = self.checkpoint_store.load()
         except RuntimeError as error:
+            message = f"Cannot load queue checkpoints ({type(error).__name__})."
             return {
-                "candidates": [], "errors": [str(error)], "checkpoints_advanced": [],
-                "summary": classification_summary([], [str(error)]),
+                "candidates": [], "errors": [message], "checkpoints_advanced": [],
+                "summary": classification_summary([], [message]),
             }
 
         for rule in rules:
@@ -861,7 +862,7 @@ class QueueMonitor:
                         scope_success[scope_key] = False
                         errors.append(
                             f"{organization_url}/{project}: "
-                            f"{type(error).__name__}: {error}"
+                            f"Discovery failed ({type(error).__name__})."
                         )
 
                     if scope_success.get(scope_key, False):

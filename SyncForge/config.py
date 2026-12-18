@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from copy import copy
 from datetime import datetime, timezone
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
@@ -14,6 +15,7 @@ import ado_client
 from network import create_http_session
 from transforms import normalize_ado_work_item_id, safe_link_url
 from notification import validate_notification_config
+from redaction import redact_text, redact_value
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -109,7 +111,30 @@ def get_prompt_input(prompt):
     return check_navigation(input(prompt))
 
 
-class ColoredConsoleFormatter(logging.Formatter):
+class SafeLogFormatter(logging.Formatter):
+    def format(self, record):
+        record = copy(record)
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                type(arg).__name__ if isinstance(arg, BaseException) else arg
+                for arg in record.args
+            )
+        elif isinstance(record.args, dict):
+            record.args = {
+                key: type(arg).__name__ if isinstance(arg, BaseException) else arg
+                for key, arg in record.args.items()
+            }
+        record.msg = redact_text(record.getMessage())
+        record.args = ()
+        if record.exc_info:
+            record.msg += f" ({record.exc_info[0].__name__})"
+        record.exc_info = None
+        record.exc_text = None
+        record.stack_info = None
+        return redact_text(super().format(record))
+
+
+class ColoredConsoleFormatter(SafeLogFormatter):
     def __init__(self, fmt=None, stream=None):
         super().__init__(fmt)
         self.stream = stream
@@ -156,7 +181,7 @@ def update_run_state(status, **updates):
     )
     temporary_path = STATE_PATH.with_suffix(".tmp")
     temporary_path.write_text(
-        json.dumps(RUNTIME.run_state, indent=2), encoding="utf-8"
+        json.dumps(redact_value(RUNTIME.run_state), indent=2), encoding="utf-8"
     )
     temporary_path.replace(STATE_PATH)
 
@@ -170,7 +195,7 @@ def load_run_state():
         RUNTIME.logger.warning("Could not load the previous run state: %s", error)
         return
     if isinstance(saved_state, dict):
-        RUNTIME.run_state.update(saved_state)
+        RUNTIME.run_state.update(redact_value(saved_state))
 
 
 def configure_logging(console_level=logging.NOTSET):
@@ -187,7 +212,7 @@ def configure_logging(console_level=logging.NOTSET):
         encoding="utf-8",
     )
     handler.setFormatter(
-        logging.Formatter(
+        SafeLogFormatter(
             "%(asctime)s [%(levelname)s] [session=%(session_id)s] "
             "[run=%(run_id)s] [jira=%(jira_issue_key)s] "
             "[orgs=%(source_orgs)s] [items=%(work_item_ids)s] %(message)s"

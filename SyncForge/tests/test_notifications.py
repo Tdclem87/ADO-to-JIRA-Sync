@@ -186,20 +186,42 @@ class NotificationTests(unittest.TestCase):
     def test_failure_message_groups_items_and_keys(self):
         message = format_failure_message(
             self.notification,
-            "run-7",
+            "0123456789abcdef0123456789abcdef",
             "2026-12-15T00:00:00Z",
-            "API failure",
+            "Incomplete discovery",
             ["First failure", "Second failure"],
             work_items=["101", "102"],
             jira_keys=["MBSD-1", "ONSD-2"],
             audit_path="C:\\audit\\run.json",
         )
         body = message.get_content()
-        self.assertIn("Run ID: run-7", body)
+        self.assertIn("Run ID: 0123456789abcdef0123456789abcdef", body)
         self.assertIn("101, 102", body)
         self.assertIn("MBSD-1, ONSD-2", body)
-        self.assertIn("- First failure", body)
-        self.assertIn("- Second failure", body)
+        self.assertIn("2 failure(s)", body)
+        self.assertIn("Queue discovery did not complete", body)
+        self.assertNotIn("First failure", body)
+        self.assertNotIn("Second failure", body)
+
+    def test_failure_message_omits_untrusted_sensitive_content(self):
+        secret = "4111 1111 1111 1111"
+        with self.assertLogs("syncforge", level="WARNING"):
+            message = format_failure_message(
+                self.notification,
+                f"run-{secret}",
+                secret,
+                f"failure {secret}",
+                [f"Account {secret}; password=synthetic-secret"],
+                work_items=["101", f"account {secret}"],
+                jira_keys=["PROJ-1", f"token={secret}"],
+                audit_path=f"C:\\audit\\{secret}.json",
+            )
+        serialized = message["Subject"] + "\n" + message.get_content()
+        self.assertNotIn(secret, serialized)
+        self.assertNotIn("synthetic-secret", serialized)
+        self.assertIn("Synchronization failure", serialized)
+        self.assertIn("101", serialized)
+        self.assertIn("PROJ-1", serialized)
 
 
 class PowerAutomateNotificationTests(unittest.TestCase):
@@ -309,7 +331,8 @@ class PowerAutomateNotificationTests(unittest.TestCase):
             self.assertEqual(cli.main(["--automated"]), 1)
 
         error = state.call_args.kwargs["error"]
-        self.assertIn("invalid start byte", error)
+        self.assertIn("UnicodeDecodeError", error)
+        self.assertNotIn("invalid start byte", error)
         self.assertIn(error, stderr.getvalue())
         self.assertIsInstance(logger.exception.call_args.args[1], UnicodeDecodeError)
         logger.warning.assert_called_once()

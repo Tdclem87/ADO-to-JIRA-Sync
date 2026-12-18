@@ -1,6 +1,6 @@
 # SyncForge
 
-This project copies Azure DevOps work item comments and attachments into Jira issues.
+This project copies Azure DevOps work item descriptions, comments, and field updates into Jira issues. Automatic attachment transfer is blocked pending manual review.
 
 ## Repository layout
 
@@ -11,6 +11,7 @@ This repo is intentionally split into public-safe and local-only files:
 - `config.py` - configuration, first-run setup, logging, and run-state persistence
 - `ado_client.py` and `jira_client.py` - Azure DevOps and Jira API operations
 - `transforms.py` - comment, attachment, and field-value transformations
+- `redaction.py` - shared text and structured-data redaction
 - `models.py` - application configuration and shared runtime state
 - `sync_service.py` - synchronization workflow and posting orchestration
 - `menu.py` - numbered command-line menu and Settings workflows
@@ -49,16 +50,13 @@ python -m unittest discover -s ".\SyncForge\tests"
 
 ## What the sync does
 
-- Reads comments and attachments from Azure DevOps work items.
+- Reads comments and attachment metadata from Azure DevOps work items.
 - Posts each work item's current state, last changed-by identity, and last changed timestamp into a Jira status comment.
 - Posts a separate Jira comment with before-and-after values when non-status fields change in the latest Azure DevOps revision.
 - Converts HTML descriptions and engineering comments into Jira-native formatting, preserving paragraphs and lists.
-- Uploads work item attachments and comment-linked screenshots to Jira using ADO's original filenames when available, adding an extension from the response content type when needed.
-- Streams attachment downloads and uploads instead of loading entire files into memory.
-- Optionally transfers supported ADO description images as Jira attachments after approval.
+- Blocks attachment and embedded-image transfer, without downloading file contents, and reports a manual-review failure.
 - Reuses one HTTP session per run for connection pooling.
-- Stores a clickable Jira link when an attachment exceeds the configured size limit.
-- Uses sync markers and ledger records to reconcile existing posts, reimports ADO comments still present in ADO but missing from Jira, and checks recorded Jira IDs to restore deleted status/field comments. Attachment uploads are tracked by ADO source URL.
+- Uses sync markers and ledger records to reconcile existing posts, reimports ADO comments still present in ADO but missing from Jira, and checks recorded Jira IDs to restore deleted status/field comments.
 - Supports multiple Azure DevOps organizations using configurable Jira prefixes.
 - Writes the retrieved comments to `work_item_comments.csv` for review.
 
@@ -162,6 +160,10 @@ configuration fails, SyncForge attempts to recover the top-level notification
 settings. An alert cannot be generated if those settings or their location cannot
 be safely recovered, including when the file is not UTF-8. Audit and activity
 logs may contain more sensitive details than the alert.
+
+SMTP failure emails likewise use fixed failure summaries instead of raw error
+details and include only validated work-item and Jira identifiers. See
+Sensitive data and attachments below for the limitations of sync redaction.
 
 If staging fails before publication, correct the folder or permissions and retry
 only the stored notification (using the same `--config` if applicable):
@@ -282,41 +284,31 @@ Example format:
 }
 ```
 
-The optional `max_attachment_size_mb` setting controls the upload limit. It defaults to `100` when omitted. Attachments larger than this limit are not uploaded; their Azure DevOps links are posted to Jira instead.
-
-Attachment size preflight first uses a HEAD request. If ADO rejects HEAD with 401/403 or does not support it, the application retries with a small streamed range GET and reads `Content-Range` or `Content-Length` when available. If both methods are blocked or omit size information, the app reports the size as unknown and continues to the normal upload step. The upload itself downloads the attachment in streamed chunks and enforces `max_attachment_size_mb` independently, so a successful download can still be uploaded or linked without relying on the preflight warning.
-
 The organization prefix is used to build the expected environment variable name for that PAT.
 
-### ADO description images
+### Sensitive data and attachments
 
-Description-image transfer is disabled by default. To opt in for an ADO
-organization, add `"sync_description_images": true` to that organization's
-configuration. Preview a sync first and explicitly approve the subsequent Jira
-write. Normal unattended-write and allowlist safeguards still apply.
+SyncForge redacts recognized card numbers, labeled account numbers, PINs,
+passphrases and other credentials, email addresses, phone numbers, SSNs, and
+selected identity fields from synchronized text and new local records.
+Sensitive HTML or rich-text content may be flattened to preserve redaction
+across formatting boundaries.
+Transaction references that do not match a sensitive pattern remain available.
+Replayed ledger details are redacted on read; redacted legacy comment snapshots
+without a fingerprint require manual review. Existing local history and ADO
+content are not changed.
 
-Only HTTPS ADO attachment URLs within the configured organization are
-downloaded. PNG, JPEG, GIF, and WebP images are decoded and validated; external
-URLs, data URLs, redirects, unsupported formats, and images exceeding 25 million
-pixels are not transferred. Existing attachment size limits still apply.
-Newly created Jira descriptions retain image positions as numbered, clickable
-**ADO source** links. These links require the reader to have ADO access; they
-are not inline images or Jira attachment links. With transfer enabled, supported
-images are also added as Jira attachments. Existing Jira descriptions are not
-edited automatically.
+Automatic attachment and image transfer is blocked and reported as a failure
+requiring manual review, regardless of `sync_description_images` or
+`max_attachment_size_mb`. Attachment contents are not downloaded or linked to
+Jira. Existing Jira attachments and historical ledger mappings are not removed.
 
-Uploads are recorded in the synchronization ledger. An interrupted or uncertain
-upload is not retried automatically: inspect the Jira issue's attachments and
-the audit/ledger with an administrator before deciding how to recover. Do not
-reset the ledger. An uploaded file may share a filename with a different image;
-filenames alone are not proof that the files match.
-
-After an approved upload, or in a later preview, SyncForge prints ordered Jira
-attachment links only when the ledger mapping agrees with the upload response or
-an attachment returned for the issue. For an existing issue, review the original
-description and insert these links at the appropriate positions manually;
-SyncForge does not overwrite the description. A normal sync can make other Jira
-changes, so preview those changes and obtain approval before proceeding.
+Redaction is pattern-based and cannot identify every secret, financial value,
+personal detail, encoding, or context. Historical logs, CSVs, audits, and ledger
+records may already contain sensitive data; fingerprints can permit guessing of
+low-entropy source content. Restrict access to all local runtime data. Keep Jira
+writes disabled for sensitive items until an authorized reviewer verifies the
+source, redacted output, and deployment controls.
 
 Example:
 
@@ -501,7 +493,7 @@ Approved Jira defaults are stored within the same prefix, scoped to ADO type and
 }
 ```
 
-After you enter a Jira issue key, the script automatically loads and displays the Jira title/summary and selected ADO work item ID. It extracts the first standalone number with at least four digits; for example, `196236 - IRP-PRIO-INC000037757282 - Error message` and `BUG 522880 - MPI Registration` produce ADO IDs `196236` and `522880`, while the embedded incident number is ignored. If no four-or-more-digit number is found, the run stops instead of asking for a replacement ID. Detailed retrieval logs and the safety preflight are always shown. The preflight identifies the target Jira issue and source organizations, lists the comments, status changes, field values, and attachment URLs/dispositions planned for posting, and warns about oversized, unknown-size, and very large text values. Large comments and field values are sent in full rather than silently truncated; Jira rejection is reported as a failed item. The script then asks whether to post the planned updates to Jira; answer `yes` or `no` (`y` and `n` are accepted) to continue or cancel without Jira changes.
+After you enter a Jira issue key, the script automatically loads and displays the Jira title/summary and selected ADO work item ID. It extracts the first standalone number with at least four digits; for example, `196236 - IRP-PRIO-INC000037757282 - Error message` and `BUG 522880 - MPI Registration` produce ADO IDs `196236` and `522880`, while the embedded incident number is ignored. If no four-or-more-digit number is found, the run stops instead of asking for a replacement ID. The preflight shows redacted comments, status changes, and field values; blocked attachments are reported as failures. Large text values are not silently truncated. The script then asks whether to post the planned updates to Jira; answer `yes` or `no` (`y` and `n` are accepted) to continue or cancel without Jira changes.
 
 ## Bulk work-item synchronization
 
@@ -526,7 +518,7 @@ Invalid IDs are ignored and duplicate IDs are removed. Bulk runs always begin in
 
 Work items are processed independently. A failed item is recorded in the SQLite ledger and does not prevent later items from completing. The final summary reports the submitted, created, updated, unchanged, skipped, and failed totals.
 
-Rerunning a batch reuses existing Jira issue mappings and labels and rechecks ledger/Jira markers before posting comments or attachments. It does not deliberately create duplicate tickets or synchronized content.
+Rerunning a batch reuses existing Jira issue mappings and labels and rechecks ledger/Jira markers before posting comments. It does not deliberately create duplicate tickets or synchronized content; attachments remain blocked for review.
 
 ## ADO support queue discovery
 
@@ -748,7 +740,7 @@ The CSV export is written next to the script as `work_item_comments.csv`.
 
 Each script writes activity and error information to a local `logs` folder next to the script. The log file is named `activity.log` and rotates at midnight. The current file plus up to 89 previous daily files are retained, so logs are kept for no more than 90 daily files. Operational messages also appear in the console through the logging system, while prompts and interactive setup instructions remain direct user prompts.
 
-Logs include setup events, retrieval counts, preview and cancellation decisions, upload/post results, and error details. Tokens, PAT values, and other credential values are never written to the logs. The `logs` folder is ignored by Git and should remain local.
+Logs include setup events, retrieval counts, preview and cancellation decisions, and post results. Exception messages are omitted from formatted log tracebacks, and recognized sensitive values are redacted. Pattern-based redaction is not a guarantee; keep the ignored `logs` folder private.
 
 Each script invocation also receives a short session ID and a run ID. Activity log lines include those IDs plus the Jira issue key, source organization, and ADO work-item IDs once known, making it possible to correlate the daily log with the ledger and JSON audit export.
 

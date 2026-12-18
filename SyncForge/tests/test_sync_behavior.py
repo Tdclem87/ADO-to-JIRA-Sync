@@ -2276,9 +2276,10 @@ class ConfigurationSetupTests(unittest.TestCase):
         self.assertIn("AZDO_MBSD_PAT", message)
         self.assertIn("Update an expired Azure DevOps PAT", message)
         self.assertIn("README.md", message)
-        self.assertIn("The PAT has expired", message)
+        self.assertNotIn("The PAT has expired", message)
+        self.assertIn("HTTPError", message)
 
-    def test_non_authentication_ado_error_keeps_original_message(self):
+    def test_non_authentication_ado_error_omits_original_message(self):
         work_item = {
             "work_item_id": 510621,
             "prefix": "MBSD",
@@ -2289,7 +2290,7 @@ class ConfigurationSetupTests(unittest.TestCase):
 
         self.assertEqual(
             message,
-            "ADO work item 510621: The Azure DevOps request timed out",
+            "ADO work item 510621: retrieval failed (Timeout).",
         )
 
     def test_initial_setup_collects_organizations_until_f4(self):
@@ -2482,7 +2483,7 @@ class JiraCreateMappingTests(unittest.TestCase):
                 sync_service.RUNTIME.config.ado_configs["ONSD"]["jira_issue_type_mappings"] = mappings
                 sync_service.RUNTIME.config.ado_configs["ONSD"]["jira_create_field_defaults"] = defaults
                 with patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
-                    with self.assertRaisesRegex(sync_service.JiraCreateReview, reason):
+                    with self.assertRaisesRegex(sync_service.JiraCreateReview, "creation validation failed"):
                         sync_service._create_or_reuse_jira_issue("ONSD", "207787", "token", approved=True, unattended=True)
                 create.assert_not_called()
         audit = json.loads(self.ledger.export_run(sync_service.RUNTIME.run_id).read_text(encoding="utf-8"))
@@ -2496,7 +2497,7 @@ class JiraCreateMappingTests(unittest.TestCase):
         config.save_jira_issue_type_mapping("ONSD", "Feature", "Change", {"customfield_42": {"id": "1"}})
         create = self.create_context()
         with patch.object(jira_client, "get_jira_issue_create_field_metadata", side_effect=requests.ConnectionError("failure")):
-            with self.assertRaisesRegex(sync_service.JiraCreateReview, "metadata retrieval failed"):
+            with self.assertRaisesRegex(sync_service.JiraCreateReview, "creation validation failed"):
                 sync_service._create_or_reuse_jira_issue("ONSD", "207787", "token", approved=True, unattended=True)
         with redirect_stdout(io.StringIO()):
             result = sync_service._create_or_reuse_jira_issue(
@@ -2688,13 +2689,10 @@ class PresentationTests(unittest.TestCase):
         self.assertEqual(ado_html_to_jira_adf_content("<pre></pre>"), [])
         text = "é & " * 10000
         self.assertEqual(get_jira_comment_text(ado_html_to_jira_adf_content(text)), text.strip())
-        doc = self.post_comment("Title", "", marker=None, links=[
-            {"filename": "image.png", "url": "https://example.invalid/image.png"},
-        ])
-        self.assertIn("image.png", get_jira_comment_text(doc))
-        image = next(block for block in doc["content"] if get_jira_comment_text(block) == "image.png")
-        self.assertEqual(image["content"][0]["marks"][0]["attrs"]["href"],
-                         "https://example.invalid/image.png")
+        with self.assertRaisesRegex(RuntimeError, "manual review"):
+            self.post_comment("Title", "", marker=None, links=[
+                {"filename": "image.png", "url": "https://example.invalid/image.png"},
+            ])
 
     def test_terminal_links_are_interactive_only_and_not_logged(self):
         output = io.StringIO()
@@ -3013,6 +3011,25 @@ class GroupedReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "has changed"):
             self.reconcile([comment], [self.jira_comment("x", "Earlier text")])
 
+    def test_redacted_comment_changes_and_legacy_snapshots_require_review(self):
+        comment = self.comment(1)
+        comment.update({
+            "CommentText": "password: [REDACTED]",
+            "PlainText": "password: [REDACTED]",
+            "ContentFingerprint": "new-digest",
+        })
+        for source in (
+            {"CommentText": "password: [REDACTED]", "ContentFingerprint": "old-digest"},
+            {"CommentText": "password: [REDACTED]"},
+        ):
+            with self.subTest(source=source):
+                self.ledger.complete_event(
+                    self.org, 42, "comment", "1", "SUP-100", "posted",
+                    target_id="x", details={"source": source},
+                )
+                with self.assertRaisesRegex(RuntimeError, "manual review"):
+                    self.reconcile([comment], [self.jira_comment("x", "existing")])
+
     def test_partial_group_history_with_unknown_members_requires_review(self):
         self.ledger.map_group_event(
             self.org, "SUP", 42, "SUP-100", "comment", "1",
@@ -3268,62 +3285,6 @@ class SyncLedgerTests(unittest.TestCase):
 
         self.assertEqual(filename, "attachment.jpg")
 
-    def test_attachment_upload_uses_ado_filename_and_image_content_type(self):
-        source_response = MagicMock()
-        source_response.__enter__.return_value = source_response
-        source_response.headers = {
-            "Content-Disposition": 'attachment; filename="customer-logo"',
-            "Content-Type": "image/png",
-            "Content-Length": "5",
-        }
-        source_response.iter_content.return_value = [b"image"]
-        upload_response = Mock()
-        upload_response.status_code = 200
-        upload_response.json.return_value = [
-            {"id": "jira-attachment", "filename": "customer-logo.png"}
-        ]
-        multipart_fields = {}
-
-        class MultipartPayload:
-            content_type = "multipart/form-data; boundary=test"
-
-        def create_payload(fields):
-            multipart_fields.update(fields)
-            return MultipartPayload()
-
-        with ExitStack() as stack:
-            config = stack.enter_context(
-                patch.object(sync_service.jira_client.RUNTIME, "config")
-            )
-            config.jira_base_url = "https://jira.example"
-            config.jira_email = "user@example.com"
-            config.max_attachment_bytes = 1024
-            session = stack.enter_context(
-                patch.object(sync_service.jira_client.RUNTIME, "session")
-            )
-            session.get.return_value = source_response
-            session.post.return_value = upload_response
-            stack.enter_context(
-                patch.object(
-                    sync_service.jira_client, "MultipartEncoder", side_effect=create_payload
-                )
-            )
-
-            uploaded, _, _ = sync_service.jira_client.upload_jira_attachment(
-                "PROJ-7",
-                {
-                    "url": "https://ado.example/_apis/wit/attachments/id",
-                    "name": "Image",
-                },
-                "ado-token",
-                "jira-token",
-                set(),
-            )
-
-        self.assertEqual(uploaded["filename"], "customer-logo.png")
-        self.assertEqual(multipart_fields["file"][0], "customer-logo.png")
-        self.assertEqual(multipart_fields["file"][2], "image/png")
-
     def test_jira_comments_use_clear_headers_and_unbolded_body(self):
         response = MagicMock()
         response.status_code = 201
@@ -3372,8 +3333,9 @@ class SyncLedgerTests(unittest.TestCase):
         self.assertEqual(footer["marks"][0]["type"], "textColor")
         self.assertEqual(footer["marks"][0]["attrs"]["color"], "#6B778C")
 
-    def test_jira_comment_http_error_includes_validation_details(self):
+    def test_jira_comment_http_error_omits_validation_details(self):
         response = Mock()
+        response.status_code = 400
         response.raise_for_status.side_effect = requests.HTTPError(
             "400 Client Error: Bad Request"
         )
@@ -3403,9 +3365,9 @@ class SyncLedgerTests(unittest.TestCase):
                     sync_marker="[SYNCFORGE_FIELDS:abc123]",
                 )
 
-        self.assertIn("Comment body is not valid!", str(raised.exception))
-        self.assertIn("Invalid document", str(raised.exception))
-        self.assertNotIn("unrelated", str(raised.exception))
+        self.assertIn("HTTP 400", str(raised.exception))
+        self.assertNotIn("Comment body is not valid!", str(raised.exception))
+        self.assertNotIn("Invalid document", str(raised.exception))
         self.assertIs(raised.exception.response, response)
 
     def test_comment_matching_supports_markerless_and_legacy_comments(self):
@@ -3930,21 +3892,6 @@ class CommentRetryTests(unittest.TestCase):
             session.post.call_args_list[1].kwargs["headers"]["Content-Type"],
             "multipart/second",
         )
-
-    def test_attachment_reconciliation_ignores_preexisting_same_name(self):
-        existing = {"id": "attachment-old", "filename": "report.pdf"}
-        uploaded = {"id": "attachment-new", "filename": "report.pdf"}
-        with patch.object(
-            sync_service.jira_client,
-            "get_jira_issue_data",
-            return_value=("", [existing, uploaded], []),
-        ):
-            result = sync_service.jira_client._find_new_jira_attachment(
-                "PROJ-7", "report.pdf", "token", {"attachment-old"}
-            )
-
-        self.assertEqual(result["id"], "attachment-new")
-        self.assertTrue(result["_reconciled"])
 
 
 class AzureRetryTests(unittest.TestCase):

@@ -6,11 +6,11 @@ Notable user-visible changes are recorded here for each release.
 
 ### Added
 
-- Opt-in discovery and validated attachment transfer for images embedded in ADO
-  descriptions; uncertain image uploads require manual review.
-- New issue descriptions retain numbered links to embedded ADO images in source
-  order. Verified Jira attachment links are displayed for manual recovery without
-  automatically replacing existing descriptions.
+- Pattern-based redaction for synchronized text, new local records, and replayed
+  ledger snapshots, including labeled account numbers, PINs, and passphrases;
+  redacted legacy comment snapshots may require manual review.
+- Attachment and embedded-image transfers are blocked and reported for manual
+  review rather than downloaded, uploaded, or linked.
 - Opt-in failure-only Microsoft 365 SMTP notification support with STARTTLS and OAuth 2.0.
 - Safe SMTP connectivity diagnostics and a separately authorized single-test-email workflow.
 - Durable run-ID notification suppression, bounded delivery retries, credential redaction, and grouped failure email formatting.
@@ -25,6 +25,8 @@ Notable user-visible changes are recorded here for each release.
 
 ### Fixed
 
+- SMTP failure notifications omit raw failure messages and unvalidated
+  identifiers, using fixed summaries instead. Existing local records remain unchanged.
 - Guard-aborted runs now record a terminal failure, preserve partial audit
   results, and send configured failure notifications before the abort propagates.
 - Controlled-write audits flag potentially incomplete partial results after an

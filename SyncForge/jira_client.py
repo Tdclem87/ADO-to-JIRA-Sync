@@ -1,54 +1,24 @@
-import json
 import re
-import tempfile
 import time
-import warnings
-from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import requests
-from PIL import Image, UnidentifiedImageError
-from requests_toolbelt.multipart.encoder import MultipartEncoder
 
 from models import RUNTIME
+from redaction import redact_value
 from transforms import (
-    get_attachment_filename, get_jira_comment_text, jira_link_node, jira_text_nodes,
-    normalize_ado_work_item_id,
+    jira_link_node, jira_text_nodes, normalize_ado_work_item_id,
 )
-
-
-def _jira_response_error_details(response):
-    try:
-        payload = response.json()
-    except ValueError:
-        payload = None
-
-    if isinstance(payload, dict):
-        details = {
-            key: payload[key]
-            for key in ("errorMessages", "errors")
-            if key in payload
-        }
-        if details:
-            return json.dumps(details, ensure_ascii=False, sort_keys=True)[:1500]
-
-    response_text = getattr(response, "text", "")
-    if isinstance(response_text, str):
-        return " ".join(response_text.split())[:1500]
-    return ""
 
 
 def _raise_for_jira_response(response):
     try:
         response.raise_for_status()
-    except requests.HTTPError as error:
-        details = _jira_response_error_details(response)
-        if not details:
-            raise
+    except requests.HTTPError:
         raise requests.HTTPError(
-            f"{error}; Jira response details: {details}",
+            f"Jira request failed (HTTP {response.status_code}).",
             response=response,
-        ) from error
+        ) from None
 
 
 def _raise_for_jira_comment_response(response):
@@ -423,7 +393,7 @@ def create_jira_issue(
         auth=(config.jira_email, jira_api_token),
         headers={"Accept": "application/json", "Content-Type": "application/json"},
         json={
-            "fields": fields
+            "fields": redact_value(fields)
         },
         timeout=30,
     )
@@ -434,201 +404,13 @@ def create_jira_issue(
     return issue_key
 
 
-def _find_new_jira_attachment(
-    issue_key, filename, jira_api_token, known_attachment_ids
-):
-    _, attachments, _ = get_jira_issue_data(
-        issue_key, jira_api_token, include_comments=False
-    )
-    existing = next(
-        (
-            attachment
-            for attachment in attachments
-            if attachment.get("filename") == filename
-            and attachment.get("id") not in known_attachment_ids
-        ),
-        None,
-    )
-    return {**existing, "_reconciled": True} if existing else None
-
-
 def upload_jira_attachment(
     issue_key, attachment, pat, jira_api_token, known_attachment_ids, *,
     before_description_image_upload=None,
 ):
-    config = RUNTIME.config
-    filename = get_attachment_filename(attachment)
-
-    temporary_path = None
-    try:
-        request_options = {}
-        if attachment.get("description_image"):
-            request_options["allow_redirects"] = False
-        with RUNTIME.session.get(
-            attachment["url"],
-            auth=("", pat),
-            stream=True,
-            timeout=30,
-            **request_options,
-        ) as response:
-            if attachment.get("description_image") and 300 <= response.status_code < 400:
-                raise RuntimeError("ADO image download redirected; manual review is required.")
-            response.raise_for_status()
-            content_type = response.headers.get(
-                "Content-Type", "application/octet-stream"
-            )
-            filename = get_attachment_filename(
-                attachment,
-                content_disposition=response.headers.get("Content-Disposition"),
-                content_type=content_type,
-            )
-            content_length = response.headers.get("Content-Length")
-            if content_length and int(content_length) > config.max_attachment_bytes:
-                message = (
-                    f"Stored link for oversized attachment: {filename} "
-                    f"(limit {config.max_attachment_bytes // (1024 * 1024)} MB)"
-                )
-                return None, message, {"filename": filename, "url": attachment["url"]}
-
-            with tempfile.NamedTemporaryFile(delete=False) as temporary_file:
-                temporary_path = temporary_file.name
-                total_bytes = 0
-                for chunk in response.iter_content(chunk_size=1024 * 1024):
-                    if not chunk:
-                        continue
-                    total_bytes += len(chunk)
-                    if total_bytes > config.max_attachment_bytes:
-                        message = (
-                            f"Stored link for oversized attachment: {filename} "
-                            f"(limit {config.max_attachment_bytes // (1024 * 1024)} MB)"
-                        )
-                        return None, message, {
-                            "filename": filename,
-                            "url": attachment["url"],
-                        }
-                    temporary_file.write(chunk)
-        if attachment.get("description_image"):
-            content_type, extension = _validate_description_image(temporary_path, content_type)
-            if Path(filename).suffix.lower() not in extension:
-                filename = str(Path(filename).with_suffix(extension[0]))
-        with open(temporary_path, "rb") as attachment_file:
-            if attachment.get("description_image"):
-                if before_description_image_upload is None:
-                    raise RuntimeError("Description image upload requires a durable claim.")
-                before_description_image_upload(filename)
-                encoder = MultipartEncoder(
-                    fields={"file": (filename, attachment_file, content_type)}
-                )
-                upload_response = RUNTIME.session.post(
-                    f"{config.jira_base_url}/rest/api/3/issue/{issue_key}/attachments",
-                    data=encoder,
-                    auth=(config.jira_email, jira_api_token),
-                    headers={
-                        "X-Atlassian-Token": "no-check",
-                        "Content-Type": encoder.content_type,
-                    },
-                    timeout=30,
-                )
-                upload_response.raise_for_status()
-                uploaded_attachment = upload_response.json()[0]
-                known_attachment_ids.add(uploaded_attachment.get("id"))
-                return uploaded_attachment, f"Uploaded attachment: {filename}", None
-            for attempt in range(4):
-                def create_encoder():
-                    attachment_file.seek(0)
-                    return MultipartEncoder(
-                        fields={"file": (filename, attachment_file, content_type)}
-                    )
-
-                try:
-                    upload_response = _post_with_rate_limit_retry(
-                        f"{config.jira_base_url}/rest/api/3/issue/{issue_key}/attachments",
-                        data_factory=create_encoder,
-                        auth=(config.jira_email, jira_api_token),
-                        headers={"X-Atlassian-Token": "no-check"},
-                        timeout=30,
-                    )
-                    if 500 <= upload_response.status_code < 600:
-                        upload_response.close()
-                        time.sleep(min(0.5 * (2**attempt), 8))
-                        existing = _find_new_jira_attachment(
-                            issue_key,
-                            filename,
-                            jira_api_token,
-                            known_attachment_ids,
-                        )
-                        if existing:
-                            known_attachment_ids.add(existing.get("id"))
-                            return (
-                                existing,
-                                f"Reconciled existing Jira attachment: {filename}",
-                                None,
-                            )
-                        if attempt == 3:
-                            upload_response.raise_for_status()
-                        continue
-                    upload_response.raise_for_status()
-                    uploaded_attachment = upload_response.json()[0]
-                    break
-                except requests.RequestException as error:
-                    response = error.response
-                    if response is not None and response.status_code < 500:
-                        raise
-                    time.sleep(min(0.5 * (2**attempt), 8))
-                    try:
-                        existing = _find_new_jira_attachment(
-                            issue_key,
-                            filename,
-                            jira_api_token,
-                            known_attachment_ids,
-                        )
-                    except requests.RequestException:
-                        raise error
-                    if existing:
-                        known_attachment_ids.add(existing.get("id"))
-                        return (
-                            existing,
-                            f"Reconciled existing Jira attachment: {filename}",
-                            None,
-                        )
-                    if attempt == 3:
-                        raise
-            else:
-                raise RuntimeError(f"Attachment upload did not complete: {filename}")
-        known_attachment_ids.add(uploaded_attachment.get("id"))
-        return uploaded_attachment, f"Uploaded attachment: {filename}", None
-    finally:
-        if temporary_path:
-            Path(temporary_path).unlink(missing_ok=True)
-
-
-def _validate_description_image(path, content_type):
-    formats = {
-        "PNG": ("image/png", (".png",)),
-        "JPEG": ("image/jpeg", (".jpg", ".jpeg")),
-        "GIF": ("image/gif", (".gif",)),
-        "WEBP": ("image/webp", (".webp",)),
-    }
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(path) as image:
-                actual_format = image.format
-                if image.width * image.height > 25_000_000:
-                    raise ValueError("ADO description image exceeds the 25 million pixel safety limit.")
-                image.verify()
-            with Image.open(path) as image:
-                image.load()
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError,
-            Image.DecompressionBombWarning) as error:
-        raise ValueError("ADO description image is invalid or too large to decode.") from error
-    if actual_format not in formats:
-        raise ValueError("ADO description image format is not supported.")
-    expected_type, extensions = formats[actual_format]
-    media_type = content_type.split(";", 1)[0].strip().lower()
-    if media_type not in {expected_type, "application/octet-stream"}:
-        raise ValueError("ADO description image type does not match its contents.")
-    return expected_type, extensions
+    raise RuntimeError(
+        "Attachment transfer blocked: contents cannot be safely inspected; manual review is required."
+    )
 
 
 def add_jira_comment(
@@ -641,6 +423,10 @@ def add_jira_comment(
     source_url=None,
     display_title=None,
 ):
+    if attachment_links:
+        raise RuntimeError(
+            "Attachment transfer blocked: contents cannot be safely inspected; manual review is required."
+        )
     config = RUNTIME.config
     header_title, separator, header_details = comment_header.partition("\n")
     content = []
@@ -791,7 +577,7 @@ def add_jira_comment(
         auth=(config.jira_email, jira_api_token),
         headers={"Accept": "application/json", "Content-Type": "application/json"},
         json={
-            "body": {"type": "doc", "version": 1, "content": content},
+            "body": redact_value({"type": "doc", "version": 1, "content": content}),
             "properties": [
                 {"key": "sd.public.comment", "value": {"internal": True}}
             ],
@@ -805,46 +591,8 @@ def add_jira_comment(
 def add_jira_comment_attachments(
     issue_key, jira_comment, attachment_links, jira_api_token
 ):
-    config = RUNTIME.config
-    body = jira_comment.get("body", {})
-    if not isinstance(body, dict):
-        return False
-
-    existing_text = get_jira_comment_text(body)
-    missing_attachments = [
-        attachment
-        for attachment in attachment_links
-        if attachment["filename"] not in existing_text
-    ]
-    if not missing_attachments:
-        return False
-
-    updated_body = dict(body)
-    content = list(body.get("content", []))
-    if "Attachments:" not in existing_text:
-        content.append(
-            {
-                "type": "paragraph",
-                "content": [{"type": "text", "text": "Attachments:"}],
-            }
+    if attachment_links:
+        raise RuntimeError(
+            "Attachment transfer blocked: contents cannot be safely inspected; manual review is required."
         )
-    for attachment in missing_attachments:
-        content.append(
-            {
-                "type": "paragraph",
-                "content": [
-                    jira_link_node(attachment["filename"], attachment["url"])
-                ],
-            }
-        )
-    updated_body["content"] = content
-
-    response = RUNTIME.session.put(
-        f"{config.jira_base_url}/rest/api/3/issue/{issue_key}/comment/{jira_comment['id']}",
-        auth=(config.jira_email, jira_api_token),
-        headers={"Accept": "application/json", "Content-Type": "application/json"},
-        json={"body": updated_body},
-        timeout=30,
-    )
-    response.raise_for_status()
-    return True
+    return False

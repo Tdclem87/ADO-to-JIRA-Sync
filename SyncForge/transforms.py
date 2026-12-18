@@ -7,6 +7,8 @@ from email.message import Message
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, parse_qsl, unquote, urljoin, urlparse
 
+from redaction import redact_text
+
 
 def normalize_ado_work_item_id(value):
     if isinstance(value, bool) or not isinstance(value, (str, int)):
@@ -22,6 +24,8 @@ def safe_link_url(value):
     if not isinstance(value, str) or not value or "\\" in value or any(
         ord(char) <= 32 or ord(char) == 127 for char in unquote(value)
     ):
+        return None
+    if redact_text(unquote(value)) != unquote(value):
         return None
     try:
         parsed = urlparse(value)

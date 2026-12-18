@@ -4,6 +4,7 @@ from datetime import datetime
 from urllib.parse import quote
 
 from models import RUNTIME
+from redaction import redact_value
 from transforms import format_ado_field_value
 from network import call_with_retry
 
@@ -267,7 +268,7 @@ def get_work_item_field_update(organization_url, work_item_id, revision, pat):
         result["open_ended_revised_date"] = True
     if state_change:
         result["state_change"] = state_change
-    return result
+    return redact_value(result)
 
 
 def get_work_item_attachments(organization_url, work_item_id, pat):
