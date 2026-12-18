@@ -272,6 +272,27 @@ def validate_controlled_write(unattended):
     limit = controlled.get("max_work_items_per_run", 1)
     if type(limit) is not int or limit < 1:
         raise ValueError("unattended.controlled_write.max_work_items_per_run must be a positive integer.")
+    mode = controlled.get("mode", "allowlist")
+    if mode not in ("allowlist", "per_organization"):
+        raise ValueError("unattended.controlled_write.mode must be allowlist or per_organization.")
+    scopes = controlled.get("queue_scopes", [])
+    if not isinstance(scopes, list):
+        raise ValueError("unattended.controlled_write.queue_scopes must be an array.")
+    normalized_scopes = []
+    seen_scopes = set()
+    for scope in scopes:
+        if not isinstance(scope, dict):
+            raise ValueError("Each controlled-write queue scope must be an object.")
+        organization, project = scope.get("organization"), scope.get("project")
+        if not isinstance(organization, str) or organization.strip().upper() not in {"ONSD", "MBSD"}:
+            raise ValueError("Controlled-write queue scopes require the ONSD or MBSD prefix.")
+        if not isinstance(project, str) or not project.strip():
+            raise ValueError("Each controlled-write queue scope requires an ADO project.")
+        identity = (organization.strip().upper(), project.strip().casefold())
+        if identity in seen_scopes:
+            raise ValueError("Controlled-write queue scopes must be unique.")
+        seen_scopes.add(identity)
+        normalized_scopes.append({"organization": identity[0], "project": project.strip()})
     allowlist = controlled.get("allowlist", [])
     if not isinstance(allowlist, list):
         raise ValueError("unattended.controlled_write.allowlist must be an array.")
@@ -299,7 +320,10 @@ def validate_controlled_write(unattended):
             "organization": organization.strip(), "project": project.strip(),
             "work_item_id": str(int(item_id)),
         })
-    return {"enabled": enabled, "max_work_items_per_run": limit, "allowlist": normalized}
+    return {
+        "enabled": enabled, "max_work_items_per_run": limit, "allowlist": normalized,
+        "mode": mode, "queue_scopes": normalized_scopes,
+    }
 
 
 def validate_jira_associations(prefix, entries):

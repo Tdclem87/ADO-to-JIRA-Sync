@@ -4252,18 +4252,44 @@ def _controlled_scope(candidate):
     }
 
 
+def _controlled_queue_candidate_allowed(candidate, scopes, ado_configs):
+    prefix = candidate.get("organization_prefix")
+    configured = ado_configs.get(prefix)
+    if prefix not in {"ONSD", "MBSD"} or not isinstance(configured, dict):
+        return False
+    if str(candidate.get("organization", "")).rstrip("/").casefold() != str(
+        configured.get("organization_url", "")
+    ).rstrip("/").casefold():
+        return False
+    return any(
+        scope["organization"] == prefix
+        and scope["project"].casefold() == str(candidate.get("project", "")).casefold()
+        for scope in scopes
+    )
+
+
 def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
     original_config = RUNTIME.config
     unattended = original_config.unattended
     controlled = validate_controlled_write(unattended)
+    queue_mode = controlled["mode"] == "per_organization"
+    approved_scopes = controlled["queue_scopes"] if queue_mode else controlled["allowlist"]
+
+    def candidate_allowed(candidate):
+        if queue_mode:
+            return _controlled_queue_candidate_allowed(
+                candidate, approved_scopes, original_config.ado_configs
+            )
+        return _controlled_candidate_allowed(candidate, approved_scopes, original_config.ado_configs)
+
     writes_enabled = (
         not preview_only and allow_jira_writes is True
         and unattended.get("allow_jira_writes", False) is True
-        and controlled["enabled"] and bool(controlled["allowlist"])
+        and controlled["enabled"] and bool(approved_scopes)
     )
     audit = {
         "enabled": controlled["enabled"], "jira_writes_enabled": writes_enabled,
-        "approved_scopes": controlled["allowlist"],
+        "approved_scopes": approved_scopes, "mode": controlled["mode"],
         "max_work_items_per_run": controlled["max_work_items_per_run"],
         "skipped_allowlist": [], "blocked_review": [], "skipped_limit": [], "skipped_ineligible": [],
         "issues_created": [], "issues_updated": [], "item_results": [],
@@ -4324,9 +4350,13 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
             audit["skipped_ineligible"].append({
                 **_controlled_scope(candidate), "reason": "manual_multi_target_only",
             })
-        elif candidate["classification"] in {"NEW_CANDIDATE", "TRACKED_UPDATE"} and not (
-            _controlled_candidate_allowed(candidate, controlled["allowlist"], RUNTIME.config.ado_configs)
-        ):
+        elif queue_mode and "REVIEW_REQUIRED" in candidate.get("jira_target_states", {}).values():
+            audit["blocked_review"].append(_controlled_scope(candidate))
+        elif queue_mode and candidate.get("is_terminal") is not False:
+            audit["skipped_ineligible"].append({
+                **_controlled_scope(candidate), "reason": "terminal_or_unverified_state",
+            })
+        elif candidate["classification"] in {"NEW_CANDIDATE", "TRACKED_UPDATE"} and not candidate_allowed(candidate):
             audit["skipped_allowlist"].append(_controlled_scope(candidate))
     print(
         f"Unattended discovery found {len(candidates)} candidate(s); "
@@ -4334,9 +4364,9 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
     )
     if not writes_enabled:
         if not preview_only and allow_jira_writes and (
-            not controlled["enabled"] or not controlled["allowlist"]
+            not controlled["enabled"] or not approved_scopes
         ):
-            LOGGER.warning("Controlled writes are disabled or the allowlist is empty; discovery only.")
+            LOGGER.warning("Controlled writes are disabled or the active scope list is empty; discovery only.")
         for candidate in candidates:
             print(
                 f"- {candidate['organization_prefix']}/{candidate['project']} "
@@ -4358,7 +4388,11 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
         candidate for candidate in candidates
         if candidate["classification"] in {"NEW_CANDIDATE", "TRACKED_UPDATE"}
         and len(candidate.get("jira_issue_keys", [])) <= 1
-        and _controlled_candidate_allowed(candidate, controlled["allowlist"], RUNTIME.config.ado_configs)
+        and (not queue_mode or (
+            candidate.get("is_terminal") is False
+            and "REVIEW_REQUIRED" not in candidate.get("jira_target_states", {}).values()
+        ))
+        and candidate_allowed(candidate)
     ]
     if not actionable:
         record_controlled("completed")
@@ -4375,10 +4409,17 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
         raise
     processed = 0
     failed = 0
-    for index, candidate in enumerate(actionable):
-        if index >= controlled["max_work_items_per_run"]:
+    selected_organizations = set()
+    selected_count = 0
+    for candidate in actionable:
+        organization = str(candidate["organization"]).rstrip("/").casefold()
+        if selected_count >= controlled["max_work_items_per_run"] or (
+            queue_mode and organization in selected_organizations
+        ):
             audit["skipped_limit"].append(_controlled_scope(candidate))
             continue
+        selected_count += 1
+        selected_organizations.add(organization)
         prefix = candidate["organization_prefix"]
         work_item_id = str(candidate["work_item_id"])
         pat_name = f"AZDO_{prefix.upper()}_PAT"
@@ -4425,9 +4466,18 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
                 LOGGER.warning("ADO item %s requires manual review; no Jira write was attempted.", work_item_id)
                 record_controlled("processing")
                 continue
+            if queue_mode and (
+                current.get("is_terminal") is not False
+                or "REVIEW_REQUIRED" in current.get("jira_target_states", {}).values()
+            ):
+                audit["skipped_ineligible"].append({
+                    **_controlled_scope(current), "reason": "terminal_or_unverified_state",
+                })
+                record_controlled("processing")
+                continue
             if (
                 current["classification"] != candidate["classification"]
-                or not _controlled_candidate_allowed(current, controlled["allowlist"], RUNTIME.config.ado_configs)
+                or not candidate_allowed(current)
                 or current["organization_prefix"] != prefix
             ):
                 audit["blocked_review"].append(_controlled_scope(candidate))

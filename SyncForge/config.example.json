@@ -70,7 +70,9 @@
     "controlled_write": {
       "enabled": false,
       "max_work_items_per_run": 1,
-      "allowlist": []
+      "mode": "allowlist",
+      "allowlist": [],
+      "queue_scopes": []
     },
     "lock_stale_seconds": 86400
   },

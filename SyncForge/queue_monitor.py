@@ -787,6 +787,9 @@ class QueueMonitor:
                                     classification = "NEW_CANDIDATE"
                             existing = candidates.get(identity)
                             if existing:
+                                existing["is_terminal"] = existing["is_terminal"] or (
+                                    state.casefold() in rule["_terminal_states_lower"]
+                                )
                                 current_keys = {key.casefold() for key in (
                                     tracking.get("jira_issue_keys") or
                                     ([tracking["jira_issue_key"]] if tracking.get("jira_issue_key") else [])
@@ -847,6 +850,7 @@ class QueueMonitor:
                                     "title": fields.get("System.Title", ""),
                                     "assigned_user": assigned_to,
                                     "state": fields.get("System.State", ""),
+                                    "is_terminal": state.casefold() in rule["_terminal_states_lower"],
                                     "tags": self._tags(fields.get("System.Tags")),
                                     "last_modified": fields.get("System.ChangedDate", ""),
                                     "discovery_reason": sorted(reasons),

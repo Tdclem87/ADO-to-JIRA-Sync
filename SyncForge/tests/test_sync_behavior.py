@@ -439,12 +439,18 @@ class UnattendedRunTests(unittest.TestCase):
             {"enabled": True, "allowlist": [{"organization": "SUP", "project": "Support", "work_item_id": True}]},
             {"enabled": True, "allowlist": [{"organization": "https://user:token@example.invalid/org",
                                             "project": "Support", "work_item_id": 1}]},
+            {"mode": "unknown"}, {"mode": "per_organization", "queue_scopes": "ONSD"},
+            {"mode": "per_organization", "queue_scopes": [{"organization": "OTHER", "project": "Support"}]},
+            {"mode": "per_organization", "queue_scopes": [{"organization": "ONSD"}]},
+            {"queue_scopes": [{"organization": "ONSD", "project": "P"},
+                              {"organization": "onsd", "project": "p"}]},
         ]
         for value in invalid:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 config.validate_controlled_write({"controlled_write": value})
         self.assertEqual(config.validate_controlled_write({}), {
             "enabled": False, "max_work_items_per_run": 1, "allowlist": [],
+            "mode": "allowlist", "queue_scopes": [],
         })
 
     def test_preview_overrides_write_flags_and_reports_writes_disabled(self):

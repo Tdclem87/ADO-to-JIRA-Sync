@@ -6,6 +6,8 @@ Notable user-visible changes are recorded here for each release.
 
 ### Added
 
+- Opt-in unattended queue selection for at most one eligible item per ONSD
+  and MBSD organization, with explicit project scopes and a shared run limit.
 - Pattern-based redaction for synchronized text, new local records, and replayed
   ledger snapshots, including labeled account numbers, PINs, and passphrases;
   redacted legacy comment snapshots may require manual review.

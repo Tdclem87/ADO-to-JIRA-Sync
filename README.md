@@ -792,7 +792,35 @@ py ".\SyncForge\syncforge.py" --automated --allow-jira-writes --quiet
 
 `--config C:\path\config.json` selects an alternate configuration. Both write flags must be JSON booleans. Controlled writes are disabled by default, and an empty allowlist never permits writes. Each entry must match the organization, project, and work-item ID: use the configured organization prefix, its full URL, or the organization name in a standard Azure DevOps Services URL. Names and project comparisons are case-insensitive; ambiguous organization aliases do not match. Work-item IDs alone never authorize writes. At most one eligible item is attempted by default; raising the positive integer limit does not truncate that item's events.
 
-Before each item, SyncForge reloads configuration and re-runs discovery without advancing checkpoints. Changed configuration, incomplete discovery, changed eligibility, or a changed/ambiguous Jira mapping blocks the write. Review-required, terminal untracked, and unchanged tracked candidates are not written; tracked closed items remain eligible. The audit JSON includes `controlled_write` scopes, skips, item outcomes, failures, and status alongside the existing records. Posted-or-reconciled counters can include reconciliation of a prior uncertain write.
+For unattended queue processing, set the following instead of using individual
+allowlist entries (keep both write controls disabled until rollout approval):
+
+```json
+"unattended": {
+  "allow_jira_writes": false,
+  "controlled_write": {
+    "enabled": false,
+    "mode": "per_organization",
+    "max_work_items_per_run": 2,
+    "queue_scopes": [
+      {"organization": "ONSD", "project": "IRP Modernization"},
+      {"organization": "MBSD", "project": "Business Functions"}
+    ]
+  },
+  "lock_stale_seconds": 86400
+}
+```
+
+In this mode, the item allowlist is ignored; the explicit queue scopes authorize
+all eligible items in those projects when writes are enabled. Discovery order
+determines the first eligible item per organization, and at most one item per
+organization is attempted, including failures. Empty scopes authorize nothing.
+The global limit still applies; set it to `2` to permit both organizations.
+Only ONSD and MBSD prefixes are supported in this mode. Terminal, unchanged,
+ambiguous, blocked, and multi-target items are excluded. Existing item-allowlist
+mode remains the default and keeps its prior treatment of tracked closed items.
+
+Before each item, SyncForge reloads configuration and re-runs discovery without advancing checkpoints. Changed configuration, incomplete discovery, changed eligibility, or a changed/ambiguous Jira mapping blocks the write. The audit JSON includes `controlled_write` scopes, skips, item outcomes, failures, and status alongside the existing records. Posted-or-reconciled counters can include reconciliation of a prior uncertain write.
 
 `--preview-only` always disables Jira writes even if automation settings permit writes. `--quiet` suppresses routine unattended output while warnings and errors remain visible. Exit codes are `0` for success, `1` for failure, `2` for an overlapping active run, and `130` for interruption.
 

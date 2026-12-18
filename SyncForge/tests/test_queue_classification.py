@@ -171,7 +171,8 @@ class QueueClassificationTests(unittest.TestCase):
         self.assertEqual(classifications, {207787: "REVIEW_REQUIRED", 207789: "EXCLUDED_TERMINAL"})
         self.assertIn("missing_jira_issue_type_mapping", result["candidates"][0]["reason_details"])
 
-    def run_controlled(self, discovery, unattended, *, preview=False, allow=True, refresh=None, sync_result=None):
+    def run_controlled(self, discovery, unattended, *, preview=False, allow=True, refresh=None,
+                       sync_result=None, sync_effect=None):
         runtime_config = Mock(
             queue_monitor=self.rules, ado_configs=self.configs,
             config_path=Path(self.temporary.name) / "config.json", unattended=unattended,
@@ -186,6 +187,7 @@ class QueueClassificationTests(unittest.TestCase):
             run = stack.enter_context(patch.object(
                 sync_service, "_run_sync_once",
                 return_value=sync_result or {"jira_issue_key": "SUP-101", "created": True, "summary": {}},
+                side_effect=sync_effect,
             ))
             result = sync_service.run_unattended_monitor(preview_only=preview, allow_jira_writes=allow)
         return result, run, monitor
@@ -287,6 +289,133 @@ class QueueClassificationTests(unittest.TestCase):
         result, run, _ = self.run_controlled(discovery, self.unattended(103))
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args.kwargs["target_override"]["jira_issue_key"], "SUP-103")
+
+    def test_per_organization_selects_first_eligible_creation_and_update(self):
+        self.configs = {
+            "ONSD": {"organization_url": "https://example.invalid/onsd"},
+            "MBSD": {"organization_url": "https://example.invalid/mbsd"},
+        }
+        def candidate(prefix, number, classification, *, terminal=False, keys=None):
+            return {
+                "organization": self.configs[prefix]["organization_url"], "organization_prefix": prefix,
+                "project": prefix + " Project", "work_item_id": number,
+                "classification": classification, "is_terminal": terminal,
+                "jira_issue_key": keys[0] if keys else None, "jira_issue_keys": keys or [],
+                "title": "Synthetic", "reason_details": [],
+            }
+        candidates = [
+            candidate("ONSD", 1, "REVIEW_REQUIRED"),
+            candidate("ONSD", 2, "TRACKED_UPDATE", terminal=True, keys=["ONSD-2"]),
+            candidate("ONSD", 3, "UNCHANGED_TRACKED", keys=["ONSD-3"]),
+            candidate("ONSD", 4, "NEW_CANDIDATE"),
+            candidate("ONSD", 5, "NEW_CANDIDATE"),
+            candidate("MBSD", 6, "TRACKED_UPDATE", keys=["MBSD-6", "MBSD-7"]),
+            candidate("MBSD", 7, "TRACKED_UPDATE", keys=["MBSD-7"]),
+            candidate("MBSD", 8, "NEW_CANDIDATE"),
+        ]
+        discovery = {"candidates": candidates, "errors": [], "summary": {}}
+        unattended = {
+            "allow_jira_writes": True,
+            "controlled_write": {
+                "enabled": True, "mode": "per_organization", "max_work_items_per_run": 2,
+                "queue_scopes": [{"organization": "ONSD", "project": "ONSD Project"},
+                                 {"organization": "MBSD", "project": "MBSD Project"}],
+            },
+        }
+        with patch.dict(os.environ, {"AZDO_ONSD_PAT": "test", "AZDO_MBSD_PAT": "test"}):
+            result, run, _ = self.run_controlled(
+                discovery, unattended,
+                sync_effect=[{"jira_issue_key": "ONSD-4", "created": True, "summary": {}},
+                             {"jira_issue_key": "MBSD-7", "created": False,
+                              "summary": {"grouped_comments_posted": 1}}],
+            )
+        self.assertEqual(result["processed"], 2)
+        self.assertEqual(
+            [call.kwargs["target_override"] for call in run.call_args_list],
+            [{"mode": "bulk_create", "prefix": "ONSD", "work_item_ids": ["4"]},
+             {"mode": "sync", "jira_issue_key": "MBSD-7", "work_item_ids": ["7"]}],
+        )
+        self.assertEqual(result["controlled_write"]["issues_created"], ["ONSD-4"])
+        self.assertEqual(result["controlled_write"]["issues_updated"], ["MBSD-7"])
+        self.assertEqual([x["work_item_id"] for x in result["controlled_write"]["skipped_limit"]], [5, 8])
+
+    def test_per_organization_failure_does_not_retry_or_block_other_queue(self):
+        self.configs = {prefix: {"organization_url": "https://example.invalid/" + prefix.lower()}
+                        for prefix in ("ONSD", "MBSD")}
+        def candidate(prefix, number):
+            return {"organization": self.configs[prefix]["organization_url"],
+                    "organization_prefix": prefix, "project": "Project", "work_item_id": number,
+                    "classification": "NEW_CANDIDATE", "is_terminal": False,
+                    "jira_issue_key": None, "title": "Synthetic", "reason_details": []}
+        discovery = {"candidates": [candidate("ONSD", 1), candidate("ONSD", 2),
+                                    candidate("MBSD", 3)], "errors": [], "summary": {}}
+        unattended = {"allow_jira_writes": True, "controlled_write": {
+            "enabled": True, "mode": "per_organization", "max_work_items_per_run": 2,
+            "queue_scopes": [{"organization": "ONSD", "project": "Project"},
+                             {"organization": "MBSD", "project": "Project"}],
+        }}
+        with patch.dict(os.environ, {"AZDO_ONSD_PAT": "test", "AZDO_MBSD_PAT": "test"}):
+            result, run, _ = self.run_controlled(
+                discovery, unattended,
+                sync_effect=[RuntimeError("uncertain"), {"jira_issue_key": "MBSD-3",
+                                                        "created": True, "summary": {}}],
+            )
+        self.assertEqual((result["processed"], result["failed"]), (1, 1))
+        self.assertEqual([c.kwargs["target_override"]["work_item_ids"] for c in run.call_args_list],
+                         [["1"], ["3"]])
+        self.assertEqual([x["work_item_id"] for x in result["controlled_write"]["skipped_limit"]], [2])
+
+    def test_per_organization_empty_scope_and_terminal_revalidation_fail_closed(self):
+        self.configs = {"ONSD": {"organization_url": "https://example.invalid/onsd"}}
+        candidate = {"organization": self.configs["ONSD"]["organization_url"],
+                     "organization_prefix": "ONSD", "project": "Project", "work_item_id": 1,
+                     "classification": "NEW_CANDIDATE", "is_terminal": False,
+                     "jira_issue_key": None, "title": "Synthetic", "reason_details": []}
+        discovery = {"candidates": [candidate], "errors": [], "summary": {}}
+        unattended = {"allow_jira_writes": True, "controlled_write": {
+            "enabled": True, "mode": "per_organization", "max_work_items_per_run": 2,
+            "queue_scopes": [],
+        }}
+        result, run, _ = self.run_controlled(discovery, unattended)
+        self.assertFalse(result["jira_writes_enabled"])
+        run.assert_not_called()
+        unattended["controlled_write"]["queue_scopes"] = [{"organization": "ONSD", "project": "Project"}]
+        refresh = deepcopy(discovery)
+        refresh["candidates"][0]["is_terminal"] = True
+        with patch.dict(os.environ, {"AZDO_ONSD_PAT": "test"}):
+            result, run, _ = self.run_controlled(discovery, unattended, refresh=refresh)
+        self.assertEqual(result["processed"], 0)
+        run.assert_not_called()
+
+    def test_per_organization_single_queue_and_unverified_terminal_fail_closed(self):
+        self.configs = {"MBSD": {"organization_url": "https://example.invalid/mbsd"}}
+        base = {"organization": self.configs["MBSD"]["organization_url"],
+                "organization_prefix": "MBSD", "project": "Project",
+                "classification": "NEW_CANDIDATE", "jira_issue_key": None,
+                "title": "Synthetic", "reason_details": []}
+        unattended = {"allow_jira_writes": True, "controlled_write": {
+            "enabled": True, "mode": "per_organization", "max_work_items_per_run": 2,
+            "queue_scopes": [{"organization": "MBSD", "project": "Project"}],
+        }}
+        discovery = {"candidates": [{**base, "work_item_id": 1},
+                                    {**base, "work_item_id": 3, "is_terminal": False,
+                                     "classification": "TRACKED_UPDATE", "jira_issue_key": "MBSD-3",
+                                     "jira_target_states": {"MBSD-3": "REVIEW_REQUIRED"}},
+                                    {**base, "work_item_id": 2, "is_terminal": False}],
+                     "errors": [], "summary": {}}
+        with patch.dict(os.environ, {"AZDO_MBSD_PAT": "test"}):
+            result, run, _ = self.run_controlled(discovery, unattended)
+        self.assertEqual(result["processed"], 1)
+        self.assertEqual(run.call_args.kwargs["target_override"]["work_item_ids"], ["2"])
+        self.assertEqual(result["controlled_write"]["skipped_ineligible"][0]["work_item_id"], 1)
+        self.assertEqual(result["controlled_write"]["blocked_review"][0]["work_item_id"], 3)
+
+    def test_discovery_marks_terminal_tracked_items_without_changing_classification(self):
+        self.mapping(103)
+        discovery = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        candidate = discovery["candidates"][0]
+        self.assertEqual(candidate["classification"], "TRACKED_UPDATE")
+        self.assertTrue(candidate["is_terminal"])
 
     def test_changed_eligibility_or_mapping_blocks_before_write(self):
         self.mapping(103)
