@@ -1807,7 +1807,7 @@ class QueueClassificationTests(unittest.TestCase):
         self.assertNotIn("old comment", body_text)
         self.assertEqual(self.ledger.get_synchronized_work_items(self.org, "SUP")[0]["watermark"]["revision"], 3)
 
-    def test_controlled_failed_comment_is_retried_without_advancing_watermark(self):
+    def test_controlled_uncertain_comment_is_not_retried_or_watermarked(self):
         self.mapping(103)
         discovery = self.discover({103: self.item(103, state="Closed")}, tags=[])
         runtime_config = Mock(
@@ -1821,11 +1821,70 @@ class QueueClassificationTests(unittest.TestCase):
         item.fields = {"System.ChangedDate": "2026-12-13T10:00:00Z"}
         item._links.additional_properties = {"workItemComments": {"href": "https://example.invalid"}}
         comments = [{"id": 2, "text": "retry me", "createdDate": "2026-12-13T10:01:00Z"}]
+        jira_comments = []
+
+        def uncertain_post(*_args, **_kwargs):
+            history, _ = self.ledger.get_issue_group_history("SUP-103")
+            self.assertEqual(history[0]["status"], "uncertain")
+            raise RuntimeError("uncertain write")
+
         with ExitStack() as stack:
             stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
             stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
             stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
             stack.enter_context(patch("builtins.input", side_effect=AssertionError("unexpected prompt")))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "write_comments_csv"))
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            monitor.return_value.discover.return_value = discovery
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_data",
+                side_effect=lambda *_args: ("Item", [], jira_comments),
+            ))
+            connection = stack.enter_context(patch.object(sync_service, "Connection"))
+            connection.return_value.clients.get_work_item_tracking_client.return_value.get_work_item.return_value = item
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=comments))
+            stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
+            stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
+            post = stack.enter_context(patch.object(
+                sync_service, "_post_or_reconcile_comment",
+                side_effect=uncertain_post,
+            ))
+            failed = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+            self.assertEqual(failed["failed"], 1)
+            self.assertIsNone(self.ledger.get_synchronized_work_items(self.org, "SUP")[0]["watermark"])
+            blocked = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+            marker = post.call_args.args[5]
+            jira_comments.append({"id": "jira-new", "body": {"type": "text", "text": marker}})
+            recovered = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        self.assertEqual(blocked["failed"], 1)
+        self.assertEqual(recovered["failed"], 0)
+        post.assert_called_once()
+        self.assertEqual(self.ledger.get_synchronized_work_items(self.org, "SUP")[0]["watermark"]["revision"], 3)
+
+    def test_grouped_post_remains_uncertain_if_success_cannot_be_recorded(self):
+        self.mapping(103)
+        discovery = self.discover({103: self.item(103, state="Closed")}, tags=[])
+        runtime_config = Mock(
+            ado_configs=self.configs, queue_monitor=self.rules,
+            config_path=Path(self.temporary.name) / "config.json",
+            update_grouping={"enabled": True}, failure_mode="continue",
+            unattended=self.unattended(103),
+        )
+        item = Mock(rev=3, fields={"System.ChangedDate": "2026-12-13T10:00:00Z"})
+        item._links.additional_properties = {"workItemComments": {"href": "https://example.invalid"}}
+        comments = [{"id": 2, "text": "test", "createdDate": "2026-12-13T10:01:00Z"}]
+        complete = self.ledger.complete_grouped_comment
+
+        def fail_success_record(*args, **kwargs):
+            if args[7] == "posted":
+                raise OSError("synthetic ledger failure")
+            return complete(*args, **kwargs)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.dict(os.environ, {"JIRA_API_TOKEN": "test-token"}))
             stack.enter_context(patch.object(sync_service, "update_run_state"))
             stack.enter_context(patch.object(sync_service, "write_comments_csv"))
             monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
@@ -1837,18 +1896,16 @@ class QueueClassificationTests(unittest.TestCase):
             stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_comments", return_value=comments))
             stack.enter_context(patch.object(sync_service.ado_client, "get_work_item_attachments", return_value=[]))
             stack.enter_context(patch.object(self.ledger, "get_field_revisions_to_check", return_value=[]))
+            stack.enter_context(patch.object(self.ledger, "complete_grouped_comment", side_effect=fail_success_record))
             post = stack.enter_context(patch.object(
-                sync_service, "_post_or_reconcile_comment",
-                side_effect=[RuntimeError("temporary failure"), ({"id": "jira-new"}, "posted")],
+                sync_service, "_post_or_reconcile_comment", return_value=({"id": "jira-new"}, "posted"),
             ))
-            failed = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
-            self.assertEqual(failed["failed"], 1)
-            self.assertIsNone(self.ledger.get_synchronized_work_items(self.org, "SUP")[0]["watermark"])
-            recovered = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
-        self.assertEqual(recovered["failed"], 0)
-        self.assertEqual(post.call_count, 2)
-        self.assertEqual(post.call_args_list[0].args[5], post.call_args_list[1].args[5])
-        self.assertEqual(self.ledger.get_synchronized_work_items(self.org, "SUP")[0]["watermark"]["revision"], 3)
+            first = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+            second = sync_service.run_unattended_monitor(preview_only=False, allow_jira_writes=True)
+        self.assertEqual((first["failed"], second["failed"]), (1, 1))
+        post.assert_called_once()
+        history, _ = self.ledger.get_issue_group_history("SUP-103")
+        self.assertEqual(history[0]["status"], "uncertain")
 
     def test_work_item_limit_does_not_truncate_pending_comments(self):
         self.mapping(103)

@@ -1,5 +1,4 @@
 import re
-import time
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -22,32 +21,12 @@ def _raise_for_jira_response(response):
 
 
 def _raise_for_jira_comment_response(response):
+    if 300 <= response.status_code < 400:
+        raise requests.HTTPError(
+            f"Jira comment request returned HTTP {response.status_code}.",
+            response=response,
+        )
     _raise_for_jira_response(response)
-
-
-def _post_with_rate_limit_retry(url, data_factory=None, **kwargs):
-    for attempt in range(4):
-        if data_factory:
-            data = data_factory()
-            kwargs["data"] = data
-            kwargs["headers"] = {
-                **kwargs.get("headers", {}),
-                "Content-Type": data.content_type,
-            }
-        response = RUNTIME.session.post(url, **kwargs)
-        if response.status_code != 429 or attempt == 3:
-            return response
-        retry_after = response.headers.get("Retry-After")
-        response.close()
-        try:
-            delay = (
-                min(max(float(retry_after), 0), 30)
-                if retry_after
-                else 0.5 * (2**attempt)
-            )
-        except (TypeError, ValueError):
-            delay = 0.5 * (2**attempt)
-        time.sleep(delay)
 
 
 def get_attachment_size(attachment, pat):
@@ -572,7 +551,7 @@ def add_jira_comment(
                 "marks": [{"type": "textColor", "attrs": {"color": "#6B778C"}}],
             }],
         })
-    response = _post_with_rate_limit_retry(
+    response = RUNTIME.session.post(
         f"{config.jira_base_url}/rest/api/3/issue/{issue_key}/comment",
         auth=(config.jira_email, jira_api_token),
         headers={"Accept": "application/json", "Content-Type": "application/json"},
@@ -583,9 +562,20 @@ def add_jira_comment(
             ],
         },
         timeout=30,
+        allow_redirects=False,
     )
     _raise_for_jira_comment_response(response)
-    return response.json()
+    try:
+        result = response.json()
+    except ValueError:
+        raise requests.RequestException(
+            "Jira comment response could not be verified.", response=response,
+        ) from None
+    if not isinstance(result, dict) or not result.get("id"):
+        raise requests.RequestException(
+            "Jira comment response could not be verified.", response=response,
+        )
+    return result
 
 
 def add_jira_comment_attachments(

@@ -539,6 +539,7 @@ def _reconcile_group_inputs(
     resolutions = {}
     known_markers = set()
     recorded_markers = set()
+    uncertain_markers = set()
 
     def add_evidence(org, item_id, event_type, source_id, status, target_id, marker=None):
         identity = (str(org).rstrip("/").casefold(), str(item_id), event_type, str(source_id))
@@ -578,6 +579,8 @@ def _reconcile_group_inputs(
     for group in history:
         normalized_marker = group["marker"].replace("ADO_TO_JIRA_GROUP:", "SYNCFORGE_GROUP:")
         recorded_markers.add(normalized_marker)
+        if group["status"] == "uncertain":
+            uncertain_markers.add(normalized_marker)
         source_events = group["details"].get("source_events", [])
         if source_events:
             known_markers.add(normalized_marker)
@@ -604,7 +607,7 @@ def _reconcile_group_inputs(
         if existing:
             if not existing.get("id"):
                 raise RuntimeError("A matching Jira group has no comment ID; manual review is required.")
-            if group["marker"] not in recorded_markers:
+            if group["marker"] not in recorded_markers or group["marker"] in uncertain_markers:
                 recovered_groups.append((group, existing))
             known_markers.add(group["marker"])
             for event in group["events"]:
@@ -636,7 +639,14 @@ def _reconcile_group_inputs(
                     )
             return False
 
-        existing = _find_jira_comment(jira_comments, marker=marker, legacy_text=legacy_text)
+        uncertain = any(
+            status == "uncertain"
+            for identity in identities
+            for status, _, _ in evidence.get(identity, [])
+        )
+        existing = _find_jira_comment(
+            jira_comments, marker=marker, legacy_text=None if uncertain else legacy_text
+        )
         if existing:
             return resolved(existing.get("id"))
         ambiguous = False
@@ -659,6 +669,8 @@ def _reconcile_group_inputs(
                             )
                     return False
                 if status in {"posted", "reconciled", "existing"} and not target_id:
+                    ambiguous = True
+                if status == "uncertain":
                     ambiguous = True
         if ambiguous:
             raise RuntimeError(
@@ -778,26 +790,27 @@ def _post_or_reconcile_comment(
                 **kwargs,
             )
             return created, "posted"
-        except requests.RequestException as error:
-            status_code = (
-                error.response.status_code if error.response is not None else None
-            )
-            retryable = status_code is None or status_code >= 500
-            if retryable:
-                time.sleep(min(0.5 * (2**attempt), 8))
+        except requests.ConnectTimeout:
+            if attempt == 3:
+                raise
+            time.sleep(min(0.5 * (2**attempt), 8))
+        except requests.RequestException:
             try:
                 _, _, refreshed_comments = jira_client.get_jira_issue_data(
                     jira_issue_key, jira_api_token
                 )
             except requests.RequestException:
-                raise error
+                raise RuntimeError(
+                    "Jira comment outcome could not be verified; manual review is required."
+                ) from None
             existing = _find_jira_comment(
-                refreshed_comments, marker=marker, legacy_text=legacy_text
+                refreshed_comments, marker=marker
             )
-            if existing:
+            if existing and existing.get("id"):
                 return existing, "reconciled"
-            if not retryable or attempt == 3:
-                raise
+            raise RuntimeError(
+                "Jira comment outcome could not be verified; manual review is required."
+            ) from None
 
 
 def _record_failure(failures, message, jira_issue_key, event_type, **source):
@@ -3370,6 +3383,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             marker = group["marker"]
             mapping_status = "pending"
             mapping_target = None
+            submission_started = False
             event = RUNTIME.ledger.get_grouped_comment(
                 group["source_org"],
                 group["project"],
@@ -3452,6 +3466,14 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                     if already_present:
                         outcome = "reconciled"
                     else:
+                        RUNTIME.ledger.complete_grouped_comment(
+                            group["source_org"], group["project"], group["work_item_id"],
+                            jira_issue_key, marker, group["category"], group["window"],
+                            "uncertain", details={"source_events": group["events"]},
+                            run_id=RUNTIME.run_id,
+                        )
+                        mapping_status = "uncertain"
+                        submission_started = True
                         target_comment, outcome = _post_or_reconcile_comment(
                             jira_issue_key,
                             "Azure DevOps grouped update",
@@ -3499,7 +3521,10 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                         group["work_item_id"],
                     )
                 except Exception as error:
-                    mapping_status = "failed"
+                    mapping_status = (
+                        "uncertain" if submission_started and not isinstance(error, requests.ConnectTimeout)
+                        else "failed"
+                    )
                     RUNTIME.ledger.complete_grouped_comment(
                         group["source_org"],
                         group["project"],
@@ -3508,7 +3533,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                         marker,
                         group["category"],
                         group["window"],
-                        "failed",
+                        mapping_status,
                         details={
                             "source_events": group["events"],
                             "error": type(error).__name__,
@@ -3518,7 +3543,9 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                     _record_failure(
                         failures,
                         f"Grouped update for ADO work item "
-                        f"{group['work_item_id']}: {type(error).__name__}",
+                        f"{group['work_item_id']}: "
+                        + ("comment outcome uncertain; manual review required."
+                           if mapping_status == "uncertain" else type(error).__name__),
                         jira_issue_key,
                         "grouped_update",
                         source_org=group["source_org"],
@@ -3646,6 +3673,10 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             continue
 
         try:
+            _complete_ledger_event(
+                source_org, comment["WorkItemId"], "comment", source_id,
+                jira_issue_key, "uncertain", source_data=comment,
+            )
             target_comment, outcome = _post_or_reconcile_comment(
                 jira_issue_key,
                 comment_header,
@@ -3701,13 +3732,15 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 "comment",
                 source_id,
                 jira_issue_key,
-                "failed",
+                "failed" if isinstance(error, requests.ConnectTimeout) else "uncertain",
                 details={"error": type(error).__name__},
                 source_data=comment,
             )
             _record_failure(
                 failures,
-                f"Jira comment post failed ({type(error).__name__}).",
+                "Jira comment post failed; manual review required."
+                if not isinstance(error, requests.ConnectTimeout)
+                else f"Jira comment post failed ({type(error).__name__}).",
                 jira_issue_key,
                 "comment",
                 source_org=source_org,
@@ -3797,6 +3830,10 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             )
             continue
         try:
+            _complete_ledger_event(
+                source_org, work_item_status["work_item_id"], "state", source_id,
+                jira_issue_key, "uncertain", source_data=work_item_status,
+            )
             target_comment, outcome = _post_or_reconcile_comment(
                 jira_issue_key,
                 status_header,
@@ -3845,13 +3882,15 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 "state",
                 source_id,
                 jira_issue_key,
-                "failed",
+                "failed" if isinstance(error, requests.ConnectTimeout) else "uncertain",
                 details={"error": type(error).__name__},
                 source_data=work_item_status,
             )
             _record_failure(
                 failures,
-                f"Status for work item {work_item_status['work_item_id']}: {type(error).__name__}",
+                f"Status for work item {work_item_status['work_item_id']}: "
+                + ("comment outcome uncertain; manual review required."
+                   if not isinstance(error, requests.ConnectTimeout) else type(error).__name__),
                 jira_issue_key,
                 "state",
                 source_org=source_org,
@@ -3947,6 +3986,10 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
             continue
 
         try:
+            _complete_ledger_event(
+                source_org, field_update["work_item_id"], "fields", source_id,
+                jira_issue_key, "uncertain", source_data=field_update,
+            )
             target_comment, outcome = _post_or_reconcile_comment(
                 jira_issue_key,
                 field_header,
@@ -3996,13 +4039,15 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
                 "fields",
                 source_id,
                 jira_issue_key,
-                "failed",
+                "failed" if isinstance(error, requests.ConnectTimeout) else "uncertain",
                 details={"error": type(error).__name__},
                 source_data=field_update,
             )
             _record_failure(
                 failures,
-                f"Field updates for work item {field_update['work_item_id']}: {type(error).__name__}",
+                f"Field updates for work item {field_update['work_item_id']}: "
+                + ("comment outcome uncertain; manual review required."
+                   if not isinstance(error, requests.ConnectTimeout) else type(error).__name__),
                 jira_issue_key,
                 "fields",
                 source_org=source_org,

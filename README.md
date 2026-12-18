@@ -655,7 +655,7 @@ Enable it in `config.json`:
 - Preview mode prints a human-readable representation of proposed grouped comments and their source events; Jira uses formatted ADF for the posted comments.
 - Attachment-only groups are not posted as grouped comments; attachment processing is shown separately.
 
-Grouping uses deterministic markers and SQLite event-to-comment mappings. Before grouping, it reconciles standalone and grouped events against existing Jira comments, including legacy markers. Failed events and deleted targets remain eligible for recovery; unknown group membership or ambiguous matching requires manual review. Jira posting is reconciled after uncertain outcomes before it retries. Attachment uploads and comment posting remain independent. Set `"enabled": false` to retain single-event synchronization.
+Grouping uses deterministic markers and SQLite event-to-comment mappings. Before grouping, it reconciles standalone and grouped events against existing Jira comments, including legacy markers. Failed events and deleted targets remain eligible for recovery; unknown group membership or ambiguous matching requires manual review. A comment write is recorded as uncertain before submission and is not reposted unless its outcome has been resolved; a matching Jira marker reconciles it, otherwise manual review is required. Attachment uploads and comment posting remain independent. Set `"enabled": false` to retain single-event synchronization.
 
 For an open-ended ADO revision timestamp, SyncForge uses the revision's actual
 `System.ChangedDate`; a missing or invalid source timestamp requires review.
@@ -746,7 +746,7 @@ Each script invocation also receives a short session ID and a run ID. Activity l
 
 The script keeps a local `run_state.json` with the latest status, target issue, work-item IDs, counts, and failures. A run with handled item failures ends as `completed_with_errors`; a guard abort is recorded as failed before it propagates, with a failure notification when configured. If a controlled-write run fails or is interrupted while its audit is in progress, the audit sets `partial_results_may_be_incomplete`; review its recorded partial results before retrying. Abrupt process termination can still leave a `running` status if cleanup cannot execute. A local SQLite `sync_ledger.sqlite3` records source snapshots, event statuses, and target Jira IDs for replay-safe runs. Each run also exports decisions and an attachment source-URL-to-Jira-target mapping as `audit/sync-<run-id>.json`. These files contain synced work-item content and URLs, so keep the ignored runtime data local and access-controlled.
 
-Set `failure_mode` in `config.json` to `continue` (the default) to record an item failure and continue, or `stop` to stop after the first item failure. Handled failures and reasons appear in the console summary, run state, and audit export. Shared HTTP-session requests and Azure DevOps SDK work-item reads retry transient 429/5xx responses; Jira writes use bounded retries and reconcile uncertain results before retrying.
+Set `failure_mode` in `config.json` to `continue` (the default) to record an item failure and continue, or `stop` to stop after the first item failure. Handled failures and reasons appear in the console summary, run state, and audit export. Shared HTTP-session reads and Azure DevOps SDK work-item reads retry transient 429/5xx responses. Jira comment writes retry connection timeouts before submission, but do not automatically retry uncertain outcomes.
 
 ## Scheduled and unattended execution
 

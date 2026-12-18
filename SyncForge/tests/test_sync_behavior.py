@@ -3000,6 +3000,39 @@ class GroupedReconciliationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "manual review"):
             self.reconcile([self.comment(1)], [])
 
+    def test_uncertain_events_block_until_their_marker_is_verified(self):
+        comment = self.comment(1)
+        self.ledger.complete_event(self.org, 42, "comment", "1", "SUP-100", "uncertain")
+        with self.assertRaisesRegex(RuntimeError, "manual review"):
+            self.reconcile([comment], [])
+        legacy = (
+            "Comment Created by: Analyst\nDate Created: 2026-01-01 10:00:00 UTC"
+            "Comment 1"
+        )
+        with self.assertRaisesRegex(RuntimeError, "manual review"):
+            self.reconcile([comment], [self.jira_comment("other", legacy)])
+        marker = sync_service._event_marker("comment", self.org, 42, "1")
+        pending, _, _, _, resolutions = self.reconcile(
+            [comment], [self.jira_comment("jira-1", marker)]
+        )
+        self.assertEqual(pending, [])
+        self.assertEqual(resolutions[0][4:6], ("reconciled", "jira-1"))
+
+    def test_uncertain_group_blocks_until_its_marker_is_verified(self):
+        comments = [self.comment(1), self.comment(2)]
+        group = update_grouper.group_updates(comments, [], [], [], self.org, "SUP", self.config)[0]
+        self.ledger.complete_grouped_comment(
+            self.org, "SUP", 42, "SUP-100", group["marker"], group["category"],
+            group["window"], "uncertain", details={"source_events": group["events"]},
+        )
+        with self.assertRaisesRegex(RuntimeError, "manual review"):
+            self.reconcile(comments, [])
+        pending, _, _, recovered, _ = self.reconcile(
+            comments, [self.jira_comment("group-1", group["marker"])]
+        )
+        self.assertEqual(pending, [])
+        self.assertEqual(recovered[0][1]["id"], "group-1")
+
     def test_changed_or_markerless_matching_comment_requires_review(self):
         comment = self.comment(1)
         with self.assertRaisesRegex(RuntimeError, "manual review"):
@@ -3819,27 +3852,29 @@ class CommentRetryTests(unittest.TestCase):
         response.status_code = 503
         return requests.HTTPError("temporary Jira failure", response=response)
 
-    def test_retries_503_after_marker_is_absent(self):
+    def test_lost_response_and_absent_marker_never_reposts(self):
+        created = []
+        def lost_response(*_args, **_kwargs):
+            created.append("comment-1")
+            raise requests.ConnectionError("synthetic lost response")
+
         with ExitStack() as stack:
             post_comment = stack.enter_context(patch.object(
                 sync_service.jira_client,
                 "add_jira_comment",
-                side_effect=[self._server_error(), {"id": "comment-1"}],
+                side_effect=lost_response,
             ))
             stack.enter_context(patch.object(
                 sync_service.jira_client,
                 "get_jira_issue_data",
                 return_value=("", [], []),
             ))
-            stack.enter_context(patch.object(sync_service, "_find_jira_comment", return_value=None))
-            stack.enter_context(patch.object(sync_service.time, "sleep"))
-            result, outcome = sync_service._post_or_reconcile_comment(
-                "PROJ-7", "marker", "body", [], "token", "marker"
-            )
-
-        self.assertEqual(result["id"], "comment-1")
-        self.assertEqual(outcome, "posted")
-        self.assertEqual(post_comment.call_count, 2)
+            with self.assertRaisesRegex(RuntimeError, "manual review"):
+                sync_service._post_or_reconcile_comment(
+                    "PROJ-7", "marker", "body", [], "token", "marker"
+                )
+        post_comment.assert_called_once()
+        self.assertEqual(created, ["comment-1"])
 
     def test_reconciles_503_when_marker_is_present(self):
         existing = {"id": "comment-1"}
@@ -3865,33 +3900,67 @@ class CommentRetryTests(unittest.TestCase):
         self.assertEqual(outcome, "reconciled")
         post_comment.assert_called_once()
 
-    def test_rate_limit_retry_recreates_stream_payload(self):
-        class Payload:
-            def __init__(self, content_type):
-                self.content_type = content_type
-
-        rate_limited = Mock(status_code=429, headers={})
-        success = Mock(status_code=200)
-        payloads = iter([Payload("multipart/first"), Payload("multipart/second")])
+    def test_connect_timeout_before_submission_can_retry(self):
         with ExitStack() as stack:
-            session = stack.enter_context(patch.object(sync_service.jira_client.RUNTIME, "session"))
-            stack.enter_context(patch.object(sync_service.jira_client.time, "sleep"))
-            session.post.side_effect = [rate_limited, success]
-
-            response = sync_service.jira_client._post_with_rate_limit_retry(
-                "https://jira.example/attachments",
-                data_factory=lambda: next(payloads),
-                headers={"X-Atlassian-Token": "no-check"},
+            post = stack.enter_context(patch.object(
+                jira_client, "add_jira_comment",
+                side_effect=[requests.ConnectTimeout(), {"id": "comment-1"}],
+            ))
+            stack.enter_context(patch.object(sync_service.time, "sleep"))
+            history = stack.enter_context(patch.object(jira_client, "get_jira_issue_data"))
+            result, outcome = sync_service._post_or_reconcile_comment(
+                "PROJ-7", "header", "body", [], "token", "marker"
             )
+        self.assertEqual((result["id"], outcome), ("comment-1", "posted"))
+        self.assertEqual(post.call_count, 2)
+        history.assert_not_called()
 
-        self.assertIs(response, success)
-        first_payload = session.post.call_args_list[0].kwargs["data"]
-        second_payload = session.post.call_args_list[1].kwargs["data"]
-        self.assertIsNot(first_payload, second_payload)
-        self.assertEqual(
-            session.post.call_args_list[1].kwargs["headers"]["Content-Type"],
-            "multipart/second",
-        )
+    def test_connect_timeout_retries_are_bounded(self):
+        with ExitStack() as stack:
+            post = stack.enter_context(patch.object(
+                jira_client, "add_jira_comment", side_effect=requests.ConnectTimeout()
+            ))
+            stack.enter_context(patch.object(sync_service.time, "sleep"))
+            history = stack.enter_context(patch.object(jira_client, "get_jira_issue_data"))
+            with self.assertRaises(requests.ConnectTimeout):
+                sync_service._post_or_reconcile_comment(
+                    "PROJ-7", "header", "body", [], "token", "marker"
+                )
+        self.assertEqual(post.call_count, 4)
+        history.assert_not_called()
+
+    def test_success_response_without_comment_id_is_reconciled_or_blocked(self):
+        with ExitStack() as stack:
+            config = stack.enter_context(patch.object(jira_client.RUNTIME, "config"))
+            config.jira_base_url = "https://jira.example"
+            config.jira_email = "user@example.com"
+            session = stack.enter_context(patch.object(jira_client.RUNTIME, "session"))
+            session.post.return_value.status_code = 201
+            session.post.return_value.json.return_value = {}
+            stack.enter_context(patch.object(jira_client, "get_jira_issue_data", return_value=("", [], [])))
+            with self.assertRaisesRegex(RuntimeError, "manual review"):
+                sync_service._post_or_reconcile_comment(
+                    "PROJ-7", "header", "body", [], "token", "marker"
+                )
+            session.post.assert_called_once()
+
+    def test_rate_limit_and_redirect_do_not_retry_post(self):
+        for status in (429, 302):
+            with self.subTest(status=status), ExitStack() as stack:
+                config = stack.enter_context(patch.object(jira_client.RUNTIME, "config"))
+                config.jira_base_url = "https://jira.example"
+                config.jira_email = "user@example.com"
+                session = stack.enter_context(patch.object(jira_client.RUNTIME, "session"))
+                response = requests.Response()
+                response.status_code = status
+                session.post.return_value = response
+                stack.enter_context(patch.object(jira_client, "get_jira_issue_data", return_value=("", [], [])))
+                with self.assertRaisesRegex(RuntimeError, "manual review"):
+                    sync_service._post_or_reconcile_comment(
+                        "PROJ-7", "header", "body", [], "token", "marker"
+                    )
+                session.post.assert_called_once()
+                self.assertFalse(session.post.call_args.kwargs["allow_redirects"])
 
 
 class AzureRetryTests(unittest.TestCase):

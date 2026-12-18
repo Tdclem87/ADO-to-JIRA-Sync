@@ -25,6 +25,8 @@ Notable user-visible changes are recorded here for each release.
 
 ### Fixed
 
+- Uncertain Jira comment writes are reconciled by marker or blocked for manual
+  review rather than automatically reposted, including after interrupted runs.
 - SMTP failure notifications omit raw failure messages and unvalidated
   identifiers, using fixed summaries instead. Existing local records remain unchanged.
 - Guard-aborted runs now record a terminal failure, preserve partial audit
