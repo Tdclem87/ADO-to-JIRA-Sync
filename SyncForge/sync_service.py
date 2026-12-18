@@ -1411,6 +1411,7 @@ def _create_or_reuse_jira_issue(
         work_item_id,
         prefix,
     )
+    stale_claim = None
     if isinstance(claim, dict) and claim.get("jira_issue_key"):
         try:
             jira_client.get_jira_issue_data(
@@ -1421,6 +1422,7 @@ def _create_or_reuse_jira_issue(
         except requests.HTTPError as error:
             if getattr(error.response, "status_code", None) != 404:
                 raise
+            stale_claim = claim
         else:
             if (
                 not ledger_mapping
@@ -1716,79 +1718,7 @@ def _create_or_reuse_jira_issue(
     if preview_only:
         print("Preview only: no Jira ticket or ADO/Jira updates were written.")
         return "CREATION_PREVIEW", False
-    if approved:
-        RUNTIME.ledger.set_creation_claim(
-            source_org,
-            ado_project,
-            work_item_id,
-            prefix,
-            label,
-            "creating",
-            run_id=RUNTIME.run_id,
-        )
-        jira_issue_key = _create_jira_issue_with_required_fields(
-            project_key=prefix,
-            issue_type_id=issue_type["id"],
-            summary=summary,
-            description=description,
-            label=label,
-            jira_api_token=jira_api_token,
-            unattended=unattended,
-            approved_defaults=approved_defaults,
-        )
-        try:
-            RUNTIME.ledger.save_verified_mapping(
-                source_org,
-                work_item_id,
-                prefix,
-                jira_issue_key,
-                label,
-            )
-        except Exception as ledger_error:
-            LOGGER.exception(
-                "Jira ticket %s was created but local ledger mapping failed.",
-                jira_issue_key,
-            )
-            RUNTIME.ledger.set_creation_claim(
-                source_org,
-                ado_project,
-                work_item_id,
-                prefix,
-                label,
-                "created_ledger_pending",
-                jira_issue_key=jira_issue_key,
-                run_id=RUNTIME.run_id,
-            )
-            raise RuntimeError(
-                f"Jira ticket {jira_issue_key} was created, but the local ledger "
-                f"mapping could not be saved: {ledger_error}"
-            ) from ledger_error
-        RUNTIME.ledger.set_creation_claim(
-            source_org,
-            ado_project,
-            work_item_id,
-            prefix,
-            label,
-            "created",
-            jira_issue_key=jira_issue_key,
-            run_id=RUNTIME.run_id,
-        )
-        _record_issue_creation_decision(
-            jira_issue_key,
-            prefix,
-            work_item_id,
-            "created",
-            marker=label,
-            issue_type=issue_type["name"],
-            summary=summary,
-        )
-        LOGGER.info(
-            "Created Jira issue %s for ADO work item %s.",
-            jira_issue_key,
-            work_item_id,
-        )
-        return jira_issue_key, False
-    if not _confirm_jira_issue_creation():
+    if not approved and not _confirm_jira_issue_creation():
         update_run_state(
             "cancelled",
             reason="User declined Jira ticket creation.",
@@ -1807,6 +1737,14 @@ def _create_or_reuse_jira_issue(
         print("Jira ticket creation cancelled; no ticket was created.")
         return None, False
 
+    if not RUNTIME.ledger.try_begin_creation(
+        source_org, ado_project, work_item_id, prefix, label,
+        run_id=RUNTIME.run_id, stale_claim=stale_claim,
+    ):
+        raise RuntimeError(
+            f"ADO work item {work_item_id} has a concurrent or changed Jira creation "
+            "claim; manual review is required."
+        )
     jira_issue_key = _create_jira_issue_with_required_fields(
         project_key=prefix,
         issue_type_id=issue_type["id"],
@@ -1814,6 +1752,7 @@ def _create_or_reuse_jira_issue(
         description=description,
         label=label,
         jira_api_token=jira_api_token,
+        unattended=unattended,
         approved_defaults=approved_defaults,
     )
     try:

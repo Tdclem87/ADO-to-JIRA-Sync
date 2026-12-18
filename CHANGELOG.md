@@ -38,6 +38,11 @@ Notable user-visible changes are recorded here for each release.
 - ADO work-item IDs are normalized for duplicate checks, and paginated Jira
   scans recognize leading-zero variants of durable labels and source URLs.
   Incomplete verification blocks issue creation or reuse.
+- Manual and unattended synchronization share a serialized execution lock.
+  Atomic Jira creation claims prevent concurrent local creation attempts and
+  retain unresolved claims for review after uncertain outcomes.
+- Queue rule documentation clarifies how to include project-specific terminal
+  states such as `Deployed` without dropping the existing exclusions.
 
 ### Security
 

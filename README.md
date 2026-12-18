@@ -591,6 +591,10 @@ Queue review lists stable organization/project/work-item identities, classificat
 - `EXCLUDED_TERMINAL`: an untracked matching item in a terminal state (by default Resolved, Closed, Done, Completed, or Removed). Customize `terminal_states` at queue or rule level.
 - `REVIEW_REQUIRED`: an ambiguous Jira mapping, missing issue-type mapping, missing fields, or incomplete discovery.
 
+A rule's `terminal_states` replaces the queue-level list rather than extending it.
+Include the existing defaults when adding project-specific terminal states, such
+as `Deployed`. Previously tracked items remain eligible for updates.
+
 Only new candidates and tracked updates are sent for processing. Previously tracked items without a complete successful watermark are conservatively reconciled again, not assumed to require Jira writes; preview and failed synchronization do not establish a watermark. Discovery reads tracked ADO comments (including pagination); edits or removals of already synchronized comments require review rather than silently marking them synchronized. The watermark cannot detect independent deletions or changes made directly in Jira without another synchronization.
 
 Each audit export includes a `queue_discovery` object with classification counts, failure counts, and candidate reasons. `total_evaluated` includes fetched items discarded by local matching; classification counts include only retained candidates, so the totals can differ. Existing audit fields remain unchanged. Discovery does not silently accept omitted work items or WIQL result-limit responses, and a failed scope does not advance its checkpoint. On an incomplete or corrupt checkpoint, inspect and recover the checkpoint file before retrying.
@@ -678,6 +682,11 @@ The application does not use ticket title similarity as evidence. It reuses exac
 The scan checks every issue visible to the configured Jira account and may take longer in large projects. An incomplete or malformed response blocks creation and reuse. Jira permissions, search-index delays, unmarked issues, and concurrent external writers can still hide an association; review access and coordinate writers before enabling creation.
 
 If Jira creates a ticket but the SQLite mapping update fails, a durable creation claim is retained. Reprocessing the ADO item checks that claim and the Jira label/URL before any new creation attempt.
+
+Manual and unattended creation acquire an exclusive ledger claim before posting.
+An unresolved claim blocks another creation attempt until it is reconciled or
+reviewed; a previously claimed, deleted Jira issue may be replaced only after
+the existing matching checks and an unchanged-claim check succeed.
 
 Generated Jira comments use context-specific headings that lead with the useful state or field changes. Field updates use bold field names in an "Updated fields" bullet list, while work item, revision, changed-by, and changed-date details appear in a separate muted-gray metadata line. Engineering comment bodies retain their source paragraphs and lists, with the author in bold and timestamp in muted gray. The sync-reference footer remains muted and supports retry reconciliation; older comments with bracketed markers are still recognized. Grouped comments put engineering comments, field changes, and status changes before their technical metadata.
 
@@ -786,7 +795,10 @@ Before each item, SyncForge reloads configuration and re-runs discovery without 
 
 `--preview-only` always disables Jira writes even if automation settings permit writes. `--quiet` suppresses routine unattended output while warnings and errors remain visible. Exit codes are `0` for success, `1` for failure, `2` for an overlapping active run, and `130` for interruption.
 
-The unattended lock is stored beside `sync_ledger.sqlite3` as `syncforge.lock`. It records PID and start time. A live PID prevents overlap; stale or unknown lock records are recovered after the configured stale timeout.
+Manual synchronization and unattended runs share `syncforge.lock` beside
+`sync_ledger.sqlite3`. It records PID and start time; acquisition is serialized
+using an operating-system lock on `syncforge.guard`. A live PID prevents overlap;
+stale or unknown lock records are recovered after the configured stale timeout.
 
 Test manually before scheduling:
 

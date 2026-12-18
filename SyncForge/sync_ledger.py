@@ -248,6 +248,55 @@ class SyncLedger:
         )
         self.connection.commit()
 
+    def try_begin_creation(
+        self, source_org, ado_project, work_item_id, jira_project, durable_marker,
+        run_id, stale_claim=None,
+    ):
+        work_item_id = normalize_ado_work_item_id(work_item_id)
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            rows = self.connection.execute(
+                """
+                SELECT * FROM jira_creation_claims
+                WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')
+                  AND lower(ado_project) = lower(?)
+                  AND ltrim(work_item_id, '0') = ?
+                  AND lower(jira_project) = lower(?)
+                """,
+                (source_org, ado_project, work_item_id, jira_project),
+            ).fetchall()
+            if rows:
+                if len(rows) != 1 or stale_claim is None or dict(rows[0]) != stale_claim:
+                    return False
+                row = rows[0]
+                self.connection.execute(
+                    """
+                    UPDATE jira_creation_claims
+                    SET source_org = ?, ado_project = ?, work_item_id = ?, jira_project = ?,
+                        durable_marker = ?, status = 'creating', jira_issue_key = NULL,
+                        run_id = ?, updated_at = ?
+                    WHERE source_org = ? AND ado_project = ? AND work_item_id = ?
+                      AND jira_project = ?
+                    """,
+                    (source_org, ado_project, work_item_id, jira_project, durable_marker,
+                     run_id, datetime.now(timezone.utc).isoformat(),
+                     row["source_org"], row["ado_project"], row["work_item_id"], row["jira_project"]),
+                )
+            else:
+                if stale_claim is not None:
+                    return False
+                self.connection.execute(
+                    """
+                    INSERT INTO jira_creation_claims (
+                        source_org, ado_project, work_item_id, jira_project,
+                        durable_marker, status, jira_issue_key, run_id, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'creating', NULL, ?, ?)
+                    """,
+                    (source_org, ado_project, work_item_id, jira_project, durable_marker,
+                     run_id, datetime.now(timezone.utc).isoformat()),
+                )
+        return True
+
     def get_creation_claim(
         self,
         source_org,

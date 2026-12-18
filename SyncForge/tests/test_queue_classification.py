@@ -2,8 +2,10 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -799,6 +801,129 @@ class QueueClassificationTests(unittest.TestCase):
             "ado-sup-524142", f"{self.org}/_workitems/edit/524142",
         ))
         fetch.assert_not_called()
+
+    def test_creation_claim_is_exclusive_for_equivalent_ids(self):
+        other = SyncLedger(self.ledger.database_path, self.ledger.audit_dir)
+        self.addCleanup(other.close)
+        self.assertIsNone(self.ledger.get_creation_claim(self.org, "SUP", 524142, "SUP"))
+        self.assertIsNone(other.get_creation_claim(self.org, "SUP", 524142, "SUP"))
+        self.assertTrue(self.ledger.try_begin_creation(
+            self.org, "SUP", "0524142", "SUP", "label", "first"
+        ))
+        self.assertFalse(other.try_begin_creation(
+            self.org, "sup", 524142, "sup", "label", "second"
+        ))
+        claim = self.ledger.get_creation_claim(self.org, "SUP", 524142, "SUP")
+        self.assertEqual((claim["run_id"], claim["status"]), ("first", "creating"))
+
+    def test_simultaneous_equivalent_creation_claims_have_one_winner(self):
+        barrier = threading.Barrier(2)
+
+        def claim(project):
+            ledger = SyncLedger(self.ledger.database_path, self.ledger.audit_dir)
+            try:
+                barrier.wait(timeout=10)
+                return ledger.try_begin_creation(
+                    self.org, project, "0524142", project, "label", project
+                )
+            finally:
+                ledger.close()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(claim, ("SUP", "sup")))
+        self.assertEqual(sorted(results), [False, True])
+
+    def test_verified_stale_claim_replacement_is_compare_and_swap(self):
+        self.ledger.set_creation_claim(
+            self.org, "SUP", "0524142", "SUP", "label", "created",
+            jira_issue_key="SUP-1", run_id="old",
+        )
+        stale = self.ledger.get_creation_claim(self.org, "SUP", 524142, "SUP")
+        changed = dict(stale, run_id="different")
+        self.assertFalse(self.ledger.try_begin_creation(
+            self.org, "SUP", 524142, "SUP", "label", "new", stale_claim=changed
+        ))
+        self.assertTrue(self.ledger.try_begin_creation(
+            self.org, "SUP", 524142, "SUP", "label", "new", stale_claim=stale
+        ))
+        self.assertFalse(self.ledger.try_begin_creation(
+            self.org, "SUP", 524142, "SUP", "label", "other", stale_claim=stale
+        ))
+        claim = self.ledger.get_creation_claim(self.org, "SUP", 524142, "SUP")
+        self.assertEqual((claim["work_item_id"], claim["run_id"], claim["jira_issue_key"]),
+                         ("524142", "new", None))
+
+    def test_concurrent_claim_blocks_manual_and_automatic_jira_creation(self):
+        item = Mock()
+        item.fields = {"System.WorkItemType": "Bug", "System.Title": "Test"}
+        for approved in (False, True):
+            with self.subTest(approved=approved), ExitStack() as stack:
+                ledger = Mock()
+                ledger.get_created_issue.return_value = None
+                ledger.get_creation_claim.return_value = None
+                ledger.try_begin_creation.return_value = False
+                stack.enter_context(patch.object(sync_service.RUNTIME, "config", Mock(ado_configs=self.configs)))
+                stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
+                stack.enter_context(patch.object(
+                    sync_service.jira_client, "find_jira_issues_by_authoritative_reference", return_value=[]
+                ))
+                stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=(None, None, item)))
+                stack.enter_context(patch.object(
+                    sync_service, "_resolve_jira_issue_type", return_value={"id": "1", "name": "Task"}
+                ))
+                stack.enter_context(patch.object(
+                    sync_service.jira_client, "get_jira_issue_create_field_metadata",
+                    return_value=[{"fieldId": "summary", "required": True}],
+                ))
+                stack.enter_context(patch.object(sync_service, "_confirm_jira_issue_creation", return_value=True))
+                create = stack.enter_context(patch.object(sync_service, "_create_jira_issue_with_required_fields"))
+                with self.assertRaisesRegex(RuntimeError, "concurrent or changed"):
+                    sync_service._create_or_reuse_jira_issue("SUP", 101, "unused", approved=approved)
+                create.assert_not_called()
+
+    def test_uncertain_manual_and_automatic_creation_cannot_retry_a_post(self):
+        item = Mock()
+        item.fields = {"System.WorkItemType": "Bug", "System.Title": "Test"}
+        for approved, item_id in ((False, 101), (True, 102)):
+            with self.subTest(approved=approved), ExitStack() as stack:
+                stack.enter_context(patch.object(sync_service.RUNTIME, "config", Mock(ado_configs=self.configs)))
+                stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+                stack.enter_context(patch.object(
+                    sync_service.jira_client, "find_jira_issues_by_authoritative_reference", return_value=[]
+                ))
+                stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=(None, None, item)))
+                stack.enter_context(patch.object(
+                    sync_service, "_resolve_jira_issue_type", return_value={"id": "1", "name": "Task"}
+                ))
+                stack.enter_context(patch.object(
+                    sync_service.jira_client, "get_jira_issue_create_field_metadata",
+                    return_value=[{"fieldId": "summary", "required": True}],
+                ))
+                stack.enter_context(patch.object(sync_service, "_confirm_jira_issue_creation", return_value=True))
+                create = stack.enter_context(patch.object(
+                    sync_service, "_create_jira_issue_with_required_fields",
+                    side_effect=requests.ConnectionError("uncertain response"),
+                ))
+                with self.assertRaises(requests.ConnectionError):
+                    sync_service._create_or_reuse_jira_issue("SUP", item_id, "unused", approved=approved)
+                with self.assertRaisesRegex(RuntimeError, "unresolved Jira creation claim"):
+                    sync_service._create_or_reuse_jira_issue("SUP", item_id, "unused", approved=approved)
+                create.assert_called_once()
+
+    def test_configured_deployed_state_excludes_new_but_not_tracked_items(self):
+        self.rules["rules"][0]["terminal_states"] = [
+            *queue_monitor.DEFAULT_TERMINAL_STATES, "Deployed",
+        ]
+        self.mapping(102)
+        result = self.discover({
+            101: self.item(101, state="Deployed", tags="i3v"),
+            102: self.item(102, state="Deployed", tags="i3v"),
+            103: self.item(103, state="Active", tags="i3v"),
+        })
+        classifications = {x["work_item_id"]: x["classification"] for x in result["candidates"]}
+        self.assertEqual(classifications, {
+            101: "EXCLUDED_TERMINAL", 102: "TRACKED_UPDATE", 103: "NEW_CANDIDATE",
+        })
 
     def test_creation_checks_padded_matches_even_if_exact_marker_exists(self):
         runtime_config = Mock(

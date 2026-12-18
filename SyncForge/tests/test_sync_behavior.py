@@ -2,6 +2,7 @@ import json
 import io
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -343,6 +344,64 @@ class UnattendedRunTests(unittest.TestCase):
             acquired = lock.acquire()
             self.assertIsNotNone(acquired)
             lock.release()
+
+    def test_acquisition_guard_serializes_stale_lock_recovery(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            lock_path = Path(temporary_directory) / "sync.lock"
+            lock_path.write_text(json.dumps({"pid": 999999999}), encoding="utf-8")
+            lock = run_lock.ExecutionLock(lock_path)
+            with run_lock._acquisition_guard(lock_path.with_suffix(".guard")) as acquired:
+                self.assertTrue(acquired)
+                self.assertIsNone(lock.acquire())
+                self.assertTrue(lock_path.exists())
+            self.assertIsNotNone(lock.acquire())
+            lock.release()
+
+    def test_inaccessible_process_is_not_treated_as_stale(self):
+        lock = run_lock.ExecutionLock("unused.lock")
+        with patch.object(run_lock.os, "name", "posix"):
+            with patch.object(run_lock.os, "kill", side_effect=PermissionError):
+                self.assertTrue(lock._pid_is_running(123))
+
+    def test_acquisition_guard_excludes_another_process(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            lock_path = Path(temporary_directory) / "sync.lock"
+            script = (
+                "import sys; from pathlib import Path; "
+                f"sys.path.insert(0, {str(Path(run_lock.__file__).parent)!r}); "
+                "from run_lock import _acquisition_guard; "
+                "guard = _acquisition_guard(Path(sys.argv[1])); "
+                "acquired = guard.__enter__(); print(acquired, flush=True); "
+                "sys.stdin.readline(); guard.__exit__(None, None, None)"
+            )
+            process = subprocess.Popen(
+                [sys.executable, "-c", script, str(lock_path.with_suffix(".guard"))],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                self.assertEqual(process.stdout.readline().strip(), "True")
+                self.assertIsNone(run_lock.ExecutionLock(lock_path).acquire())
+            finally:
+                _, error = process.communicate(input="\n", timeout=10)
+            self.assertEqual(process.returncode, 0, error)
+
+    def test_manual_sync_shares_the_unattended_lock(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            ledger_path = Path(temporary_directory) / "ledger.sqlite3"
+            unattended = run_lock.ExecutionLock(ledger_path.with_name("syncforge.lock"))
+            self.assertIsNotNone(unattended.acquire())
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(cli, "LEDGER_PATH", ledger_path))
+                stack.enter_context(patch.object(cli.RUNTIME, "config", Mock(unattended={})))
+                sync = stack.enter_context(patch.object(cli, "run_sync", return_value="done"))
+                with self.assertRaisesRegex(RuntimeError, "synchronization is active"):
+                    cli._run_manual_locked({"mode": "create"})
+                sync.assert_not_called()
+                unattended.release()
+                self.assertEqual(cli._run_manual_locked({"mode": "create"}), "done")
+                sync.assert_called_once_with({"mode": "create"})
+                self.assertIsNotNone(unattended.acquire())
+                unattended.release()
 
     def test_preview_only_is_default(self):
         parser = cli.build_parser()

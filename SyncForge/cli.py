@@ -151,6 +151,17 @@ def _run_unattended(args):
     return 0
 
 
+def _run_manual_locked(target_override=None):
+    stale_seconds = int(RUNTIME.config.unattended.get("lock_stale_seconds", 86400))
+    lock = ExecutionLock(LEDGER_PATH.with_name("syncforge.lock"), stale_seconds=stale_seconds)
+    if lock.acquire() is None:
+        raise RuntimeError("Another SyncForge synchronization is active.")
+    try:
+        return run_sync(target_override)
+    finally:
+        lock.release()
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -273,7 +284,7 @@ def main(argv=None):
             _run_unattended_locked(args)
         else:
             ensure_setup()
-            run_main_menu(run_sync)
+            run_main_menu(_run_manual_locked)
     except (NavigationBack, WorkflowCancelled):
         update_run_state(
             "cancelled",
