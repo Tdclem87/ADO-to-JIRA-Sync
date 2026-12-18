@@ -795,6 +795,99 @@ class MainMenuTests(unittest.TestCase):
 
 
 class JiraMatchingTests(unittest.TestCase):
+    def test_padded_ado_markers_are_matched_across_all_jira_pages(self):
+        source = "https://dev.azure.com/mbsd/_workitems/edit/524142"
+        session = Mock()
+        first = Mock()
+        first.json.return_value = {
+            "isLast": False, "nextPageToken": "next",
+            "issues": [
+                {"key": "MBSD-1", "fields": {"labels": ["ado-mbsd-0524142"], "description": None}},
+                {"key": "MBSD-2", "fields": {"labels": ["ado-mbsd-1524142"], "description": None}},
+            ],
+        }
+        second = Mock()
+        second.json.return_value = {
+            "isLast": True, "issues": [
+                {"key": "MBSD-3", "fields": {
+                    "labels": [], "description": {"content": [{"attrs": {
+                        "href": "https://dev.azure.com/mbsd/_workitems/edit/000524142?view=1",
+                    }}]},
+                }},
+                {"key": "MBSD-4", "fields": {
+                    "labels": [], "description": "https://dev.azure.com/other/_workitems/edit/0524142",
+                }},
+                {"key": "MBSD-5", "fields": {
+                    "labels": ["ado-mbsd-05241420"],
+                    "description": "https://evil.invalid/?next=https://dev.azure.com/mbsd/_workitems/edit/0524142",
+                }},
+            ],
+        }
+        session.get.side_effect = [first, second]
+        runtime_config = Mock(jira_base_url="https://jira.example", jira_email="user@example.invalid")
+        with patch.object(jira_client.RUNTIME, "config", runtime_config), \
+                patch.object(jira_client.RUNTIME, "session", session):
+            matches = jira_client.find_jira_issues_by_authoritative_reference(
+                "MBSD", "ado-mbsd-524142", source, "token"
+            )
+        self.assertEqual(matches, ["MBSD-1", "MBSD-3"])
+        self.assertEqual(session.get.call_args_list[1].kwargs["params"]["nextPageToken"], "next")
+
+    def test_incomplete_jira_marker_scan_fails_closed(self):
+        session = Mock()
+        response = Mock()
+        response.json.return_value = {
+            "isLast": False, "issues": [
+                {"key": "MBSD-1", "fields": {"labels": ["ado-mbsd-0524142"], "description": None}}
+            ],
+        }
+        session.get.return_value = response
+        runtime_config = Mock(jira_base_url="https://jira.example", jira_email="user@example.invalid")
+        with patch.object(jira_client.RUNTIME, "config", runtime_config), \
+                patch.object(jira_client.RUNTIME, "session", session):
+            with self.assertRaisesRegex(RuntimeError, "pagination"):
+                jira_client.find_jira_issues_by_authoritative_reference(
+                    "MBSD", "ado-mbsd-524142",
+                    "https://dev.azure.com/mbsd/_workitems/edit/524142", "token"
+                )
+
+    def test_padded_search_input_matches_canonical_jira_marker(self):
+        response = Mock()
+        response.json.return_value = {
+            "isLast": True, "issues": [
+                {"key": "MBSD-1", "fields": {"labels": ["ado-mbsd-524142"], "description": None}}
+            ],
+        }
+        session = Mock()
+        session.get.return_value = response
+        runtime_config = Mock(jira_base_url="https://jira.example", jira_email="user@example.invalid")
+        with patch.object(jira_client.RUNTIME, "config", runtime_config), \
+                patch.object(jira_client.RUNTIME, "session", session):
+            matches = jira_client.find_jira_issues_by_authoritative_reference(
+                "MBSD", "ado-mbsd-0524142",
+                "https://dev.azure.com/mbsd/_workitems/edit/0524142", "token"
+            )
+        self.assertEqual(matches, ["MBSD-1"])
+
+    def test_jira_marker_scan_rejects_repeated_cursor_and_missing_fields(self):
+        source = "https://dev.azure.com/mbsd/_workitems/edit/524142"
+        response = Mock()
+        runtime_config = Mock(jira_base_url="https://jira.example", jira_email="user@example.invalid")
+        for payload, message in (
+            ({"isLast": False, "nextPageToken": "same", "issues": []}, "pagination"),
+            ({"isLast": True, "issues": [{"key": "MBSD-1", "fields": {"labels": []}}]}, "issue data"),
+        ):
+            with self.subTest(payload=payload):
+                response.json.return_value = payload
+                session = Mock()
+                session.get.return_value = response
+                with patch.object(jira_client.RUNTIME, "config", runtime_config), \
+                        patch.object(jira_client.RUNTIME, "session", session):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        jira_client.find_jira_issues_by_authoritative_reference(
+                            "MBSD", "ado-mbsd-524142", source, "token"
+                        )
+
     def test_authoritative_reference_requires_exact_label_or_source_url(self):
         marker = "ado-mbsd-510626"
         source_url = "https://dev.azure.com/mbsd/_workitems/edit/510626"
@@ -802,6 +895,7 @@ class JiraMatchingTests(unittest.TestCase):
         first = Mock()
         first.raise_for_status.return_value = None
         first.json.return_value = {
+            "isLast": True,
             "issues": [
                 {
                     "key": "MBSD-123",
@@ -812,10 +906,7 @@ class JiraMatchingTests(unittest.TestCase):
                 }
             ]
         }
-        second = Mock()
-        second.raise_for_status.return_value = None
-        second.json.return_value = {"issues": []}
-        session.get.side_effect = [first, second]
+        session.get.return_value = first
 
         runtime_config = Mock()
         runtime_config.jira_base_url = "https://jira.example"
@@ -1329,7 +1420,7 @@ class ConfigurationSetupTests(unittest.TestCase):
             stack.enter_context(
                 patch.object(
                     sync_service.jira_client,
-                    "find_jira_issues_by_label",
+                    "find_jira_issues_by_authoritative_reference",
                     return_value=[],
                 )
             )
@@ -1632,7 +1723,7 @@ class ConfigurationSetupTests(unittest.TestCase):
             stack.enter_context(
                 patch.object(
                     sync_service.jira_client,
-                    "find_jira_issues_by_label",
+                    "find_jira_issues_by_authoritative_reference",
                     return_value=["MBSD-123"],
                 )
             )
@@ -1674,7 +1765,7 @@ class ConfigurationSetupTests(unittest.TestCase):
             find_issues = stack.enter_context(
                 patch.object(
                     sync_service.jira_client,
-                    "find_jira_issues_by_label",
+                    "find_jira_issues_by_authoritative_reference",
                     return_value=[],
                 )
             )
@@ -1700,6 +1791,7 @@ class ConfigurationSetupTests(unittest.TestCase):
         find_issues.assert_called_once_with(
             "MBSD",
             "ado-mbsd-510626",
+            "https://dev.azure.com/mbsd/_workitems/edit/510626",
             "jira-token",
         )
         get_issue_data.assert_called_once_with(
@@ -1721,7 +1813,7 @@ class ConfigurationSetupTests(unittest.TestCase):
             stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
             stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_data",
                                              return_value=("Item", [], [])))
-            stack.enter_context(patch.object(sync_service.jira_client, "find_jira_issues_by_label",
+            stack.enter_context(patch.object(sync_service.jira_client, "find_jira_issues_by_authoritative_reference",
                                              return_value=["mbsd-123", "MBSD-123"]))
             create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue"))
             key, reused = sync_service._create_or_reuse_jira_issue("MBSD", "510626", "token")
@@ -1775,7 +1867,7 @@ class ConfigurationSetupTests(unittest.TestCase):
             stack.enter_context(
                 patch.object(
                     sync_service.jira_client,
-                    "find_jira_issues_by_label",
+                    "find_jira_issues_by_authoritative_reference",
                     return_value=[],
                 )
             )
@@ -1859,7 +1951,7 @@ class ConfigurationSetupTests(unittest.TestCase):
             stack.enter_context(
                 patch.object(
                     sync_service.jira_client,
-                    "find_jira_issues_by_label",
+                    "find_jira_issues_by_authoritative_reference",
                     return_value=[],
                 )
             )
@@ -2221,7 +2313,7 @@ class JiraCreateMappingTests(unittest.TestCase):
         ))
 
     def create_context(self):
-        self.stack.enter_context(patch.object(jira_client, "find_jira_issues_by_label", return_value=[]))
+        self.stack.enter_context(patch.object(jira_client, "find_jira_issues_by_authoritative_reference", return_value=[]))
         item = Mock()
         item.fields = {"System.WorkItemType": "Feature", "System.Title": "Test"}
         self.stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=({}, None, item)))
@@ -2708,7 +2800,7 @@ class PresentationTests(unittest.TestCase):
             stack.enter_context(patch.object(sync_service.sys, "stdout", output))
             stack.enter_context(patch.object(
                 sync_service.jira_client,
-                "find_jira_issues_by_label",
+                "find_jira_issues_by_authoritative_reference",
                 return_value=["ONSD-1788", "ONSD-1789"],
             ))
             create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue"))

@@ -631,6 +631,354 @@ class QueueClassificationTests(unittest.TestCase):
             self.assertTrue(tracked[str(item)]["review_required"])
             self.assertIsNone(tracked[str(item)]["jira_issue_key"])
 
+    def approved_mbsd(self):
+        associations = [
+            {"project": "Business Functions", "work_item_id": 510628,
+             "jira_issue_keys": ["MBSD-165"], "excluded_jira_issue_keys": ["MBSD-164"]},
+            {"project": "Business Functions", "work_item_id": 524142,
+             "jira_issue_keys": ["MBSD-142", "MBSD-143"]},
+            {"project": "Business Functions", "work_item_id": 527011,
+             "jira_issue_keys": ["MBSD-124", "MBSD-129"]},
+        ]
+        self.configs = {"MBSD": {"organization_url": self.org, "jira_associations": associations}}
+        self.rules["rules"][0].update({
+            "organization_prefix": "MBSD", "project": "Business Functions",
+        })
+        environment = patch.dict(os.environ, {"AZDO_MBSD_PAT": "test-token"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        return associations
+
+    def test_explicit_associations_resolve_only_approved_evidence(self):
+        associations = self.approved_mbsd()
+        self.ledger.save_created_issue(self.org, 510628, "MBSD", "MBSD-165", "label")
+        for item, key, status in (
+            (510628, "MBSD-164", "no_changes"),
+            (524142, "MBSD-142", "posted"), (524142, "MBSD-143", "posted"),
+            (527011, "MBSD-124", "posted"), (527011, "MBSD-129", "posted"),
+        ):
+            self.ledger.complete_event(self.org, item, "fields", "1", key, status)
+        result = self.discover({item: self.item(item) for item in (510628, 524142, 527011)})
+        self.assertEqual(result["errors"], [])
+        found = {item["work_item_id"]: item for item in result["candidates"]}
+        for approval in associations:
+            item = found[approval["work_item_id"]]
+            self.assertEqual(item["classification"], "TRACKED_UPDATE")
+            self.assertEqual(item["jira_issue_keys"], approval["jira_issue_keys"])
+        self.assertNotIn("MBSD-164", found[510628]["jira_issue_keys"])
+
+        self.ledger.complete_event(self.org, 524142, "fields", "2", "MBSD-999", "failed")
+        self.ledger.set_creation_claim(self.org, "Business Functions", 527011, "MBSD",
+                                       "marker", "creating")
+        found = {item["work_item_id"]: item for item in self.discover({
+            item: self.item(item) for item in (524142, 527011)
+        })["candidates"]}
+        self.assertEqual(found[524142]["classification"], "REVIEW_REQUIRED")
+        self.assertEqual(found[527011]["classification"], "REVIEW_REQUIRED")
+        self.ledger.save_created_issue(self.org, 510628, "MBSD", "MBSD-164", "label")
+        candidate = self.discover({510628: self.item(510628)})["candidates"][0]
+        self.assertEqual(candidate["classification"], "REVIEW_REQUIRED")
+
+    def test_partial_failure_is_tracked_per_target_and_never_automated(self):
+        self.approved_mbsd()
+        for key in ("MBSD-142", "MBSD-143"):
+            self.ledger.record_decision(
+                run_id="prior", jira_issue_key=key, event_type="queue_watermark",
+                decision="completed", source_org=self.org, work_item_id=524142,
+                details={"revision": 3, "changed_date": "2026-12-13T10:00:00Z",
+                         "comment_fingerprints": ado_client.comment_fingerprints([])},
+            )
+        self.ledger.complete_event(self.org, 524142, "fields", "3", "MBSD-143", "failed")
+        discovery = self.discover({524142: self.item(524142)})
+        candidate = discovery["candidates"][0]
+        self.assertEqual(candidate["jira_target_states"], {
+            "MBSD-142": "UNCHANGED_TRACKED", "MBSD-143": "TRACKED_UPDATE",
+        })
+        unattended = {
+            "allow_jira_writes": True,
+            "controlled_write": {
+                "enabled": True, "max_work_items_per_run": 1,
+                "allowlist": [{"organization": "MBSD", "project": "Business Functions",
+                               "work_item_id": 524142}],
+            },
+        }
+        result, run, _ = self.run_controlled(discovery, unattended)
+        run.assert_not_called()
+        self.assertEqual(result["controlled_write"]["skipped_ineligible"][0]["reason"],
+                         "manual_multi_target_only")
+
+        runtime_config = Mock(queue_monitor=self.rules, ado_configs=self.configs)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            monitor.return_value.discover.return_value = discovery
+            stack.enter_context(patch.object(sync_service, "get_prompt_input", side_effect=["A", "MBSD-143"]))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            run = stack.enter_context(patch.object(sync_service, "_run_sync_once"))
+            sync_service._run_queue_review()
+        self.assertEqual(run.call_args.kwargs["target_override"]["jira_issue_key"], "MBSD-143")
+        self.assertEqual(run.call_count, 1)
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+            monitor.return_value.discover.return_value = discovery
+            stack.enter_context(patch.object(sync_service, "get_prompt_input", side_effect=["A", "MBSD-143"]))
+            stack.enter_context(patch.object(sync_service, "update_run_state"))
+            stack.enter_context(patch.object(sync_service, "_run_sync_once", side_effect=RuntimeError("failed")))
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                sync_service._run_queue_review()
+        tracked = self.ledger.get_synchronized_work_items(
+            self.org, "MBSD", config.validate_jira_associations("MBSD", self.configs["MBSD"]["jira_associations"])
+        )
+        states = next(item for item in tracked if item["work_item_id"] == "524142")["target_watermarks"]
+        self.assertIsNotNone(states["MBSD-142"])
+        self.assertIsNone(states["MBSD-143"])
+
+        initially_single = deepcopy(discovery)
+        initially_single["candidates"][0]["jira_issue_keys"] = ["MBSD-142"]
+        initially_single["candidates"][0]["jira_issue_key"] = "MBSD-142"
+        result, run, _ = self.run_controlled(initially_single, unattended, refresh=discovery)
+        run.assert_not_called()
+        self.assertEqual(result["failed"], 1)
+
+    def test_associations_block_creation_and_validate_input(self):
+        approvals = self.approved_mbsd()
+        with patch.object(sync_service.RUNTIME, "config", Mock(ado_configs=self.configs)):
+            with self.assertRaisesRegex(RuntimeError, "approved Jira associations"):
+                sync_service._create_or_reuse_jira_issue("MBSD", 524142, "unused")
+        invalid = [
+            [{"project": "x", "work_item_id": 1, "jira_issue_keys": ["OTHER-1"]}],
+            [{"project": "x", "work_item_id": 1, "jira_issue_keys": ["MBSD-1", "mbsd-1"]}],
+            [{"project": "x", "work_item_id": 1, "jira_issue_keys": ["MBSD-1"],
+              "excluded_jira_issue_keys": ["mbsd-1"]}],
+            [approvals[0], approvals[0]],
+        ]
+        for entries in invalid:
+            with self.subTest(entries=entries), self.assertRaises(ValueError):
+                config.validate_jira_associations("MBSD", entries)
+
+    def test_padded_work_item_ids_cannot_bypass_associations_or_ledger(self):
+        approvals = self.approved_mbsd()
+        self.assertEqual(config.parse_bulk_work_item_ids("0524142,524142"), ["524142"])
+        with patch.object(sync_service.RUNTIME, "config", Mock(ado_configs=self.configs)):
+            with self.assertRaisesRegex(RuntimeError, "approved Jira associations"):
+                sync_service._create_or_reuse_jira_issue("MBSD", "0524142", "unused")
+        self.ledger.save_created_issue(self.org, "0524142", "MBSD", "MBSD-142", "label")
+        self.assertEqual(self.ledger.get_created_issue(self.org, 524142, "MBSD")["jira_issue_key"], "MBSD-142")
+        self.ledger.set_creation_claim(self.org, "Business Functions", "0524142",
+                                       "MBSD", "label", "creating")
+        self.assertEqual(self.ledger.get_creation_claim(self.org, "Business Functions", 524142, "MBSD")["status"],
+                         "creating")
+        tracked = self.ledger.get_synchronized_work_items(
+            self.org, "MBSD", config.validate_jira_associations("MBSD", approvals)
+        )
+        item = next(item for item in tracked if item["work_item_id"] == "524142")
+        self.assertTrue(item["review_required"])
+        self.ledger.save_created_issue(self.org, "524142", "MBSD", "MBSD-143", "label")
+        with self.assertRaisesRegex(RuntimeError, "Conflicting Jira mappings"):
+            self.ledger.get_created_issue(self.org, "0524142", "MBSD")
+
+    def test_padded_legacy_claim_blocks_duplicate_creation(self):
+        self.configs["SUP"]["jira_associations"] = []
+        self.ledger.set_creation_claim(self.org, "SUP", "0524142", "SUP", "label", "creating")
+        runtime_config = Mock(ado_configs=self.configs)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "session", None))
+            lookup = stack.enter_context(patch.object(
+                sync_service.jira_client, "find_jira_issues_by_authoritative_reference", return_value=[]
+            ))
+            fetch = stack.enter_context(patch.object(sync_service, "_get_ado_work_item"))
+            with self.assertRaisesRegex(RuntimeError, "unresolved Jira creation claim"):
+                sync_service._create_or_reuse_jira_issue("SUP", "0524142", "unused")
+        self.assertEqual(lookup.call_args.args[1:3], (
+            "ado-sup-524142", f"{self.org}/_workitems/edit/524142",
+        ))
+        fetch.assert_not_called()
+
+    def test_creation_checks_padded_matches_even_if_exact_marker_exists(self):
+        runtime_config = Mock(
+            ado_configs=self.configs, jira_base_url="https://jira.example",
+            jira_email="user@example.invalid",
+        )
+        first = Mock()
+        first.json.return_value = {
+            "isLast": False, "nextPageToken": "second",
+            "issues": [{"key": "SUP-1", "fields": {
+                "labels": ["ado-sup-524142"], "description": None,
+            }}],
+        }
+        second = Mock()
+        second.json.return_value = {
+            "isLast": True, "issues": [{"key": "SUP-2", "fields": {
+                "labels": ["ado-sup-0524142"], "description": None,
+            }}],
+        }
+        session = Mock()
+        session.get.side_effect = [first, second]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "session", session))
+            create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue"))
+            result = sync_service._create_or_reuse_jira_issue("SUP", "0524142", "unused")
+        self.assertEqual(result, (None, False))
+        create.assert_not_called()
+        self.assertIsNone(self.ledger.get_created_issue(self.org, 524142, "SUP"))
+
+    def test_single_padded_jira_marker_is_reused_without_ledger_mapping(self):
+        runtime_config = Mock(
+            ado_configs=self.configs, jira_base_url="https://jira.example",
+            jira_email="user@example.invalid",
+        )
+        response = Mock()
+        response.json.return_value = {
+            "isLast": True, "issues": [{"key": "SUP-2", "fields": {
+                "labels": ["ado-sup-0524142"], "description": None,
+            }}],
+        }
+        session = Mock()
+        session.get.return_value = response
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "session", session))
+            create = stack.enter_context(patch.object(sync_service.jira_client, "create_jira_issue"))
+            result = sync_service._create_or_reuse_jira_issue("SUP", 524142, "unused", preview_only=True)
+        self.assertEqual(result, ("SUP-2", True))
+        create.assert_not_called()
+        self.assertIsNone(self.ledger.get_created_issue(self.org, 524142, "SUP"))
+
+    def test_existing_mapping_is_not_reused_when_marker_scan_fails(self):
+        self.ledger.save_created_issue(self.org, 524142, "SUP", "SUP-1", "label")
+        runtime_config = Mock(ado_configs=self.configs)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "session", Mock()))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_data", return_value=("Item", [], [])
+            ))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "find_jira_issues_by_label", return_value=[]
+            ))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "find_jira_issues_by_authoritative_reference",
+                side_effect=RuntimeError("pagination incomplete"),
+            ))
+            with self.assertRaisesRegex(RuntimeError, "verify"):
+                sync_service._create_or_reuse_jira_issue("SUP", 524142, "unused")
+
+    def test_creation_claim_is_not_reused_when_marker_scan_fails(self):
+        self.ledger.set_creation_claim(
+            self.org, "SUP", 524142, "SUP", "label", "created", jira_issue_key="SUP-1"
+        )
+        runtime_config = Mock(ado_configs=self.configs)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_data", return_value=("Item", [], [])
+            ))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "find_jira_issues_by_authoritative_reference",
+                side_effect=RuntimeError("pagination incomplete"),
+            ))
+            with self.assertRaisesRegex(RuntimeError, "verify"):
+                sync_service._create_or_reuse_jira_issue("SUP", 524142, "unused")
+        self.assertIsNone(self.ledger.get_created_issue(self.org, 524142, "SUP"))
+
+    def test_stale_mapping_is_preserved_if_marker_scan_fails(self):
+        self.ledger.save_created_issue(self.org, 524142, "SUP", "SUP-1", "label")
+        response = requests.Response()
+        response.status_code = 404
+        runtime_config = Mock(ado_configs=self.configs)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+            stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "get_jira_issue_data",
+                side_effect=requests.HTTPError("missing", response=response),
+            ))
+            stack.enter_context(patch.object(
+                sync_service.jira_client, "find_jira_issues_by_authoritative_reference",
+                side_effect=RuntimeError("pagination incomplete"),
+            ))
+            with self.assertRaisesRegex(RuntimeError, "verify"):
+                sync_service._create_or_reuse_jira_issue("SUP", 524142, "unused")
+        self.assertEqual(self.ledger.get_created_issue(self.org, 524142, "SUP")["jira_issue_key"], "SUP-1")
+
+    def test_review_on_one_target_preserves_and_limits_other_target(self):
+        self.approved_mbsd()
+        self.comments.return_value = [{"id": 1, "text": "edited"}]
+        self.ledger.record_decision(
+            run_id="prior", jira_issue_key="MBSD-142", event_type="queue_watermark",
+            decision="completed", source_org=self.org, work_item_id=524142,
+            details={"revision": 3, "changed_date": "2026-12-13T10:00:00Z",
+                     "comment_fingerprints": ado_client.comment_fingerprints([{"id": 1, "text": "original"}])},
+        )
+        discovery = self.discover({524142: self.item(524142)})
+        candidate = discovery["candidates"][0]
+        self.assertEqual(candidate["jira_target_states"], {
+            "MBSD-142": "REVIEW_REQUIRED", "MBSD-143": "TRACKED_UPDATE",
+        })
+        self.rules["rules"].append(deepcopy(self.rules["rules"][0]))
+        overlapping = self.discover({524142: self.item(524142)})["candidates"][0]
+        self.assertEqual(overlapping["jira_target_states"], candidate["jira_target_states"])
+        self.rules["rules"].pop()
+        runtime_config = Mock(queue_monitor=self.rules, ado_configs=self.configs)
+        for choice, expected in (("MBSD-142", None), ("MBSD-143", "MBSD-143")):
+            with self.subTest(choice=choice), ExitStack() as stack:
+                stack.enter_context(patch.object(sync_service.RUNTIME, "config", runtime_config))
+                stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", self.ledger))
+                monitor = stack.enter_context(patch.object(sync_service, "QueueMonitor"))
+                monitor.return_value.discover.return_value = discovery
+                stack.enter_context(patch.object(sync_service, "get_prompt_input", side_effect=["A", choice]))
+                stack.enter_context(patch.object(sync_service, "update_run_state"))
+                run = stack.enter_context(patch.object(sync_service, "_run_sync_once"))
+                sync_service._run_queue_review()
+                if expected is None:
+                    run.assert_not_called()
+                else:
+                    self.assertEqual(run.call_args.kwargs["target_override"]["jira_issue_key"], expected)
+        unattended = {
+            "allow_jira_writes": True,
+            "controlled_write": {
+                "enabled": True, "max_work_items_per_run": 1,
+                "allowlist": [{"organization": "MBSD", "project": "Business Functions",
+                               "work_item_id": 524142}],
+            },
+        }
+        _, run, _ = self.run_controlled(discovery, unattended)
+        run.assert_not_called()
+        self.ledger.complete_event(self.org, 524142, "fields", "9", "MBSD-999", "failed")
+        conflicted = self.discover({524142: self.item(524142)})["candidates"][0]
+        self.assertEqual(conflicted["classification"], "REVIEW_REQUIRED")
+        self.assertEqual(conflicted["jira_target_states"], {})
+
+    def test_project_mismatch_and_unresolved_matching_failure_require_review(self):
+        self.approved_mbsd()
+        self.rules["rules"][0]["project"] = "Another Project"
+        result = self.discover({524142: self.item(524142)})
+        self.assertEqual(result["candidates"][0]["classification"], "REVIEW_REQUIRED")
+        self.rules["rules"][0]["project"] = "Business Functions"
+        self.ledger.record_matching_decision(
+            "prior", self.org, "Business Functions", 524142, None,
+            "matching_failure", "source", candidates=[], details={},
+        )
+        result = self.discover({524142: self.item(524142)})
+        self.assertEqual(result["candidates"][0]["classification"], "REVIEW_REQUIRED")
+
+    def test_unapproved_foreign_jira_project_requires_review(self):
+        self.approved_mbsd()
+        self.ledger.complete_event(self.org, 524142, "fields", "1", "OTHER-1", "failed")
+        result = self.discover({524142: self.item(524142)})
+        self.assertEqual(result["candidates"][0]["classification"], "REVIEW_REQUIRED")
+
     def test_watermark_invalidation_uses_case_insensitive_jira_identity(self):
         self.mapping(103)
         self.watermark(103)

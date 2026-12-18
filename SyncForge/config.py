@@ -12,7 +12,7 @@ from urllib.parse import urlparse
 from models import AppConfig, RUNTIME
 import ado_client
 from network import create_http_session
-from transforms import safe_link_url
+from transforms import normalize_ado_work_item_id, safe_link_url
 from notification import validate_notification_config
 
 
@@ -277,6 +277,47 @@ def validate_controlled_write(unattended):
     return {"enabled": enabled, "max_work_items_per_run": limit, "allowlist": normalized}
 
 
+def validate_jira_associations(prefix, entries):
+    if not isinstance(entries, list):
+        raise ValueError(f"{prefix}.jira_associations must be an array.")
+    normalized = []
+    seen_items = set()
+    pattern = re.compile(rf"{re.escape(prefix)}-[1-9][0-9]*", re.IGNORECASE | re.ASCII)
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Each Jira association must be an object.")
+        project = entry.get("project")
+        item = entry.get("work_item_id")
+        if not isinstance(project, str) or not project.strip():
+            raise ValueError("Each Jira association requires an ADO project.")
+        try:
+            item = normalize_ado_work_item_id(item)
+        except ValueError as error:
+            raise ValueError("Each Jira association requires a positive work_item_id.") from error
+        if item in seen_items:
+            raise ValueError(f"Duplicate Jira association for {prefix} work item {item}.")
+        seen_items.add(item)
+        lists = []
+        for field in ("jira_issue_keys", "excluded_jira_issue_keys"):
+            keys = entry.get(field, [])
+            if not isinstance(keys, list) or (field == "jira_issue_keys" and not keys):
+                raise ValueError(f"Jira association {field} must be a non-empty array of keys." if field == "jira_issue_keys"
+                                 else f"Jira association {field} must be an array.")
+            if any(not isinstance(key, str) or not pattern.fullmatch(key) for key in keys):
+                raise ValueError(f"Jira association {field} contains an invalid {prefix} issue key.")
+            keys = [key.upper() for key in keys]
+            if len(set(keys)) != len(keys):
+                raise ValueError(f"Jira association {field} contains duplicate keys.")
+            lists.append(keys)
+        if set(lists[0]) & set(lists[1]):
+            raise ValueError("Approved and excluded Jira association keys must not overlap.")
+        normalized.append({
+            "project": project.strip(), "work_item_id": item,
+            "jira_issue_keys": lists[0], "excluded_jira_issue_keys": lists[1],
+        })
+    return normalized
+
+
 def load_configuration():
     if not CONFIG_PATH.exists():
         raise RuntimeError(
@@ -293,6 +334,8 @@ def load_configuration():
 
     try:
         ado_configs = configuration["ado_configs"]
+        for prefix, ado_config in ado_configs.items():
+            validate_jira_associations(prefix, ado_config.get("jira_associations", []))
         jira_configuration = configuration["jira"]
         jira_base_url = jira_configuration["base_url"].rstrip("/")
         jira_email = jira_configuration["email"]
@@ -1029,7 +1072,8 @@ def parse_bulk_work_item_ids(input_value):
         value = candidate.strip().strip("\"'")
         if not value:
             continue
-        if re.fullmatch(r"\d{4,}", value):
+        if re.fullmatch(r"[0-9]{4,}", value) and int(value) > 0:
+            value = normalize_ado_work_item_id(value)
             if value not in seen:
                 seen.add(value)
                 work_item_ids.append(value)

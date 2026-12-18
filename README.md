@@ -595,7 +595,24 @@ Only new candidates and tracked updates are sent for processing. Previously trac
 
 Each audit export includes a `queue_discovery` object with classification counts, failure counts, and candidate reasons. `total_evaluated` includes fetched items discarded by local matching; classification counts include only retained candidates, so the totals can differ. Existing audit fields remain unchanged. Discovery does not silently accept omitted work items or WIQL result-limit responses, and a failed scope does not advance its checkpoint. On an incomplete or corrupt checkpoint, inspect and recover the checkpoint file before retrying.
 
-**Safety:** Case-only Jira key differences are treated as the same issue; different issue numbers and conflicting historical evidence still require review. Keep unattended writes disabled until a controlled preview has been reviewed. Do not run concurrent writers against the same Jira issue: Jira comment posting is not an atomic idempotent operation.
+An operator can approve existing associations in the relevant `ado_configs` entry:
+
+```json
+"jira_associations": [
+  {
+    "project": "Support Team",
+    "work_item_id": 123,
+    "jira_issue_keys": ["ORG1-101", "ORG1-102"],
+    "excluded_jira_issue_keys": ["ORG1-100"]
+  }
+]
+```
+
+Use the ADO project name and the Jira project prefix matching the configuration entry. Exclusions are explicit historical keys, not targets; omit the list if none are excluded. Review unknown evidence, unresolved matching failures, incomplete creation claims, or an authoritative creation mapping to an excluded key before proceeding. Approved associations block issue creation for that work item. Synchronization watermarks and failures are tracked per Jira target. Multi-target items are skipped by unattended runs; queue review requires an operator to select one pending Jira target at a time.
+
+For an approved multi-target item, an edited or removed comment can require review on one Jira target while another remains eligible for manual selection. Queue output and audit records show each target's state; a mapping conflict or incomplete discovery still blocks the item as a whole.
+
+**Safety:** Case-only Jira key differences are treated as the same issue; unapproved issue numbers and conflicting historical evidence still require review. Keep unattended writes disabled until a controlled preview has been reviewed. Do not run concurrent writers against the same Jira issue: Jira comment posting is not an atomic idempotent operation.
 
 ## Intelligent update grouping
 
@@ -650,13 +667,15 @@ Before creating a Jira ticket, the application resolves the ADO work item in thi
 
 1. Existing mapping in `sync_ledger.sqlite3`.
 2. A verified creation claim from an interrupted Jira creation.
-3. Jira search for an exact durable ADO label or exact ADO work-item URL.
+3. A paginated Jira project scan for a durable ADO label or source URL, treating leading-zero ID variants as the same work item.
 4. Manual-review status when multiple authoritative matches exist.
 5. Eligible-for-creation status when no authoritative match exists.
 
 The primary durable reference is the ADO source URL combined with organization and project identity. The existing `ado-<prefix>-<work-item-id>` label remains supported and is stored on new Jira tickets.
 
 The application does not use ticket title similarity as evidence. It reuses exactly one verified match; multiple matches remain blocked until manual review. Conflicting ledger and Jira mappings are not overwritten.
+
+The scan checks every issue visible to the configured Jira account and may take longer in large projects. An incomplete or malformed response blocks creation and reuse. Jira permissions, search-index delays, unmarked issues, and concurrent external writers can still hide an association; review access and coordinate writers before enabling creation.
 
 If Jira creates a ticket but the SQLite mapping update fails, a durable creation claim is retained. Reprocessing the ADO item checks that claim and the Jira label/URL before any new creation attempt.
 

@@ -17,6 +17,11 @@ Notable user-visible changes are recorded here for each release.
 - Mocked regression coverage for notification success, failure, retry, timeout, and duplicate behavior.
 - Opt-in Power Automate JSON-file failure notifications with atomic publication,
   durable duplicate suppression, and a notification-only safe retry command.
+- Operator-approved Jira associations support multiple targets per ADO work
+  item, with explicit exclusions and manual selection of one target at a time.
+- Synchronization watermarks, comment review, and pending failures are tracked
+  independently for each approved Jira target; unattended multi-target writes
+  remain blocked.
 
 ### Fixed
 
@@ -30,6 +35,9 @@ Notable user-visible changes are recorded here for each release.
   the first label when the same image is referenced more than once.
 - Regression coverage confirms ambiguous tracked mappings remain blocked even
   when the work items are allowlisted for controlled writes.
+- ADO work-item IDs are normalized for duplicate checks, and paginated Jira
+  scans recognize leading-zero variants of durable labels and source URLs.
+  Incomplete verification blocks issue creation or reuse.
 
 ### Security
 

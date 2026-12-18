@@ -1,9 +1,10 @@
 import json
+import re
 import tempfile
 import time
 import warnings
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 from PIL import Image, UnidentifiedImageError
@@ -12,6 +13,7 @@ from requests_toolbelt.multipart.encoder import MultipartEncoder
 from models import RUNTIME
 from transforms import (
     get_attachment_filename, get_jira_comment_text, jira_link_node, jira_text_nodes,
+    normalize_ado_work_item_id,
 )
 
 
@@ -290,17 +292,28 @@ def find_jira_issues_by_label(project_key, label, jira_api_token):
     return [issue["key"] for issue in issues if issue.get("key")]
 
 
-def _contains_authoritative_reference(value, reference):
+def _contains_authoritative_reference(value, source, work_item_id):
     if isinstance(value, str):
-        return reference in value
+        for match in re.finditer(r"https?://[^\s<>\"']+", value, re.IGNORECASE):
+            candidate = urlsplit(match.group(0).rstrip(".,;:!?)]}"))
+            parent, separator, item_id = candidate.path.rstrip("/").rpartition("/")
+            if (
+                separator and candidate.scheme.casefold() == source.scheme.casefold()
+                and candidate.netloc.casefold() == source.netloc.casefold()
+                and parent.casefold() == source.path.rpartition("/")[0].casefold()
+                and re.fullmatch(r"[0-9]+", item_id)
+                and item_id.lstrip("0") == work_item_id
+            ):
+                return True
+        return False
     if isinstance(value, dict):
         return any(
-            _contains_authoritative_reference(child, reference)
+            _contains_authoritative_reference(child, source, work_item_id)
             for child in value.values()
         )
     if isinstance(value, list):
         return any(
-            _contains_authoritative_reference(child, reference)
+            _contains_authoritative_reference(child, source, work_item_id)
             for child in value
         )
     return False
@@ -312,38 +325,79 @@ def find_jira_issues_by_authoritative_reference(
     source_url,
     jira_api_token,
 ):
+    if not isinstance(project_key, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", project_key):
+        raise ValueError("Invalid Jira project key for duplicate verification.")
+    marker_prefix, separator, marker_id = durable_marker.rpartition("-")
+    source = urlsplit(source_url)
+    if not separator or not marker_prefix or not source.scheme or not source.netloc:
+        raise ValueError("Invalid ADO marker or source URL for duplicate verification.")
+    work_item_id = normalize_ado_work_item_id(marker_id)
+    if normalize_ado_work_item_id(source.path.rpartition("/")[2]) != work_item_id:
+        raise ValueError("ADO marker and source URL identify different work items.")
+    if RUNTIME.session is None:
+        raise RuntimeError("Jira session is unavailable for duplicate verification.")
+
+    marker_pattern = re.compile(re.escape(marker_prefix) + r"-([0-9]+)", re.IGNORECASE | re.ASCII)
     config = RUNTIME.config
     candidate_keys = set()
-
-    for jql in (
-        f'project = "{project_key}" AND labels = "{durable_marker}"',
-        f'project = "{project_key}" AND text ~ "{source_url}"',
-    ):
+    seen_keys = set()
+    seen_tokens = set()
+    next_token = None
+    for _ in range(10000):
+        params = {
+            "jql": f'project = "{project_key}" ORDER BY key ASC',
+            "maxResults": 100,
+            "fields": "key,labels,description",
+        }
+        if next_token is not None:
+            params["nextPageToken"] = next_token
         response = RUNTIME.session.get(
             f"{config.jira_base_url}/rest/api/3/search/jql",
-            params={
-                "jql": jql,
-                "maxResults": 50,
-                "fields": "key,labels,description",
-            },
+            params=params,
             auth=(config.jira_email, jira_api_token),
             headers={"Accept": "application/json"},
             timeout=30,
         )
         response.raise_for_status()
-        for issue in response.json().get("issues", []):
+        payload = response.json()
+        if (
+            not isinstance(payload, dict) or not isinstance(payload.get("issues"), list)
+            or not isinstance(payload.get("isLast"), bool)
+            or payload.get("warningMessages") or payload.get("errorMessages")
+        ):
+            raise RuntimeError("Jira duplicate verification returned an incomplete pagination response.")
+        for issue in payload["issues"]:
+            if not isinstance(issue, dict):
+                raise RuntimeError("Jira duplicate verification returned an invalid issue.")
             issue_key = issue.get("key")
-            fields = issue.get("fields", {}) or {}
-            labels = fields.get("labels", []) or []
-            if issue_key and durable_marker in labels:
-                candidate_keys.add(issue_key)
-            elif issue_key and _contains_authoritative_reference(
-                fields.get("description"),
-                source_url,
+            fields = issue.get("fields")
+            if (
+                not isinstance(issue_key, str)
+                or not re.fullmatch(re.escape(project_key) + r"-[1-9][0-9]*", issue_key, re.IGNORECASE | re.ASCII)
+                or issue_key.casefold() in seen_keys
+                or not isinstance(fields, dict) or "description" not in fields
+                or not isinstance(fields.get("labels"), list)
+                or any(not isinstance(label, str) for label in fields["labels"])
+                or not isinstance(fields["description"], (dict, list, str, type(None)))
+            ):
+                raise RuntimeError("Jira duplicate verification returned incomplete or repeated issue data.")
+            seen_keys.add(issue_key.casefold())
+            if any(
+                match and match.group(1).lstrip("0") == work_item_id
+                for match in (marker_pattern.fullmatch(label) for label in fields["labels"])
             ):
                 candidate_keys.add(issue_key)
-
-    return sorted(candidate_keys)
+            elif _contains_authoritative_reference(fields["description"], source, work_item_id):
+                candidate_keys.add(issue_key)
+        if payload["isLast"]:
+            if payload.get("nextPageToken"):
+                raise RuntimeError("Jira duplicate verification returned inconsistent pagination.")
+            return sorted(candidate_keys)
+        next_token = payload.get("nextPageToken")
+        if not isinstance(next_token, str) or not next_token or next_token in seen_tokens:
+            raise RuntimeError("Jira duplicate verification returned incomplete pagination.")
+        seen_tokens.add(next_token)
+    raise RuntimeError("Jira duplicate verification exceeded its pagination limit.")
 
 
 def create_jira_issue(

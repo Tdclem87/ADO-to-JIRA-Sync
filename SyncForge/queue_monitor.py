@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import ado_client
+from config import validate_jira_associations
 from models import RUNTIME
 from network import call_with_retry
 
@@ -48,6 +49,8 @@ def record_discovery(ledger, run_id, result):
                     "work_item_id": item["work_item_id"],
                     "classification": item["classification"],
                     "reasons": item["reason_details"],
+                    "jira_issue_keys": item.get("jira_issue_keys", []),
+                    "jira_target_states": item.get("jira_target_states", {}),
                 }
                 for item in result["candidates"]
             ],
@@ -600,8 +603,11 @@ class QueueMonitor:
                         if self.ledger:
                             cache_key = (organization_url.casefold(), str(configured).casefold())
                             if cache_key not in tracking_cache:
+                                associations = validate_jira_associations(
+                                    configured, ado_configs[configured].get("jira_associations", [])
+                                )
                                 tracking_cache[cache_key] = self.ledger.get_synchronized_work_items(
-                                    organization_url, configured
+                                    organization_url, configured, approved_associations=associations
                                 )
                             synchronized = tracking_cache[cache_key]
                             synchronized_by_id = {
@@ -691,6 +697,7 @@ class QueueMonitor:
                                 reason for reason in reasons
                                 if reason in {"previously_synchronized", "changed_since_checkpoint"}
                             )
+                            states = None
                             state = str(fields.get("System.State") or "").strip()
                             if not state:
                                 classification = "REVIEW_REQUIRED"
@@ -698,10 +705,16 @@ class QueueMonitor:
                                 scope_success[scope_key] = False
                                 errors.append(f"{organization_url}/{project}: work item {work_item_id} has no state.")
                             elif tracking:
-                                watermark = tracking.get("watermark") or {}
                                 revision = fields.get("System.Rev")
                                 changed = fields.get("System.ChangedDate")
-                                if tracking.get("review_required") or not tracking.get("jira_issue_key"):
+                                target_keys = tracking.get("jira_issue_keys") or (
+                                    [tracking["jira_issue_key"]] if tracking.get("jira_issue_key") else []
+                                )
+                                if (
+                                    tracking.get("review_required") or not target_keys
+                                    or (tracking.get("approved_project") and
+                                        tracking["approved_project"].casefold() != project.casefold())
+                                ):
                                     classification = "REVIEW_REQUIRED"
                                     details.append("ambiguous_or_missing_jira_mapping")
                                 elif revision is None or not changed:
@@ -712,30 +725,45 @@ class QueueMonitor:
                                         f"{organization_url}/{project}: work item {work_item_id} "
                                         "has no revision or changed date."
                                     )
-                                elif isinstance(watermark.get("comment_fingerprints"), dict):
-                                    if identity not in comment_fingerprints:
-                                        comments = ado_client.get_work_item_comments_for_project(
-                                            organization_url, project, work_item_id, pat
-                                        )
-                                        comment_fingerprints[identity] = ado_client.comment_fingerprints(comments)
-                                    current_comments = comment_fingerprints[identity]
-                                    prior_comments = watermark["comment_fingerprints"]
-                                    if any(
-                                        current_comments.get(comment_id) != fingerprint
-                                        for comment_id, fingerprint in prior_comments.items()
-                                    ):
-                                        classification = "REVIEW_REQUIRED"
-                                        details.append("edited_or_removed_ado_comment")
-                                    elif (
-                                        current_comments == prior_comments
-                                        and str(revision) == str(watermark.get("revision"))
-                                        and _same_timestamp(changed, watermark.get("changed_date"))
-                                    ):
-                                        classification = "UNCHANGED_TRACKED"
-                                    else:
-                                        classification = "TRACKED_UPDATE"
                                 else:
-                                    classification = "TRACKED_UPDATE"
+                                    states = {}
+                                    for target in target_keys:
+                                        watermark = (
+                                            tracking["target_watermarks"].get(target)
+                                            if "target_watermarks" in tracking
+                                            else tracking.get("watermark")
+                                        ) or {}
+                                        if not isinstance(watermark.get("comment_fingerprints"), dict):
+                                            states[target] = "TRACKED_UPDATE"
+                                            continue
+                                        if identity not in comment_fingerprints:
+                                            comments = ado_client.get_work_item_comments_for_project(
+                                                organization_url, project, work_item_id, pat
+                                            )
+                                            comment_fingerprints[identity] = ado_client.comment_fingerprints(comments)
+                                        current_comments = comment_fingerprints[identity]
+                                        prior_comments = watermark["comment_fingerprints"]
+                                        if any(
+                                            current_comments.get(comment_id) != fingerprint
+                                            for comment_id, fingerprint in prior_comments.items()
+                                        ):
+                                            states[target] = "REVIEW_REQUIRED"
+                                        elif (
+                                            current_comments == prior_comments
+                                            and str(revision) == str(watermark.get("revision"))
+                                            and _same_timestamp(changed, watermark.get("changed_date"))
+                                        ):
+                                            states[target] = "UNCHANGED_TRACKED"
+                                        else:
+                                            states[target] = "TRACKED_UPDATE"
+                                    if "REVIEW_REQUIRED" in states.values():
+                                        details.append("edited_or_removed_ado_comment")
+                                    if "TRACKED_UPDATE" in states.values():
+                                        classification = "TRACKED_UPDATE"
+                                    elif "REVIEW_REQUIRED" in states.values():
+                                        classification = "REVIEW_REQUIRED"
+                                    else:
+                                        classification = "UNCHANGED_TRACKED"
                             elif state.casefold() in rule["_terminal_states_lower"]:
                                 classification = "EXCLUDED_TERMINAL"
                             else:
@@ -758,6 +786,27 @@ class QueueMonitor:
                                     classification = "NEW_CANDIDATE"
                             existing = candidates.get(identity)
                             if existing:
+                                current_keys = {key.casefold() for key in (
+                                    tracking.get("jira_issue_keys") or
+                                    ([tracking["jira_issue_key"]] if tracking.get("jira_issue_key") else [])
+                                )} if tracking else set()
+                                existing_keys = {key.casefold() for key in (
+                                    existing.get("jira_issue_keys") or
+                                    ([existing["jira_issue_key"]] if existing.get("jira_issue_key") else [])
+                                )}
+                                if current_keys and existing_keys and current_keys != existing_keys:
+                                    classification = "REVIEW_REQUIRED"
+                                    details.append("conflicting_jira_mappings")
+                                    existing["jira_target_states"] = {}
+                                elif current_keys and not existing_keys and tracking.get("jira_issue_keys"):
+                                    existing["jira_issue_keys"] = tracking["jira_issue_keys"]
+                                    existing["jira_target_states"] = states or {}
+                                    existing["organization_prefix"] = configured
+                                elif tracking and tracking.get("jira_issue_keys") and existing_keys:
+                                    if existing.get("jira_target_states", {}) != (states or {}):
+                                        classification = "REVIEW_REQUIRED"
+                                        details.append("conflicting_jira_target_states")
+                                        existing["jira_target_states"] = {}
                                 if tracking and tracking.get("jira_issue_key"):
                                     if (
                                         existing["jira_issue_key"]
@@ -805,6 +854,9 @@ class QueueMonitor:
                                     "jira_issue_key": tracking.get("jira_issue_key") if tracking else None,
                                     "jurisdictions": [jurisdiction] if jurisdiction else [],
                                 }
+                                if tracking and tracking.get("jira_issue_keys"):
+                                    candidates[identity]["jira_issue_keys"] = tracking["jira_issue_keys"]
+                                    candidates[identity]["jira_target_states"] = states or {}
                     except Exception as error:
                         scope_success[scope_key] = False
                         errors.append(

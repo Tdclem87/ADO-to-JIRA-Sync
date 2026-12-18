@@ -8,6 +8,15 @@ from html.parser import HTMLParser
 from urllib.parse import parse_qs, parse_qsl, unquote, urljoin, urlparse
 
 
+def normalize_ado_work_item_id(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError("ADO work item ID must be a positive integer.")
+    value = str(value).strip()
+    if not value.isascii() or not value.isdigit() or int(value) < 1:
+        raise ValueError("ADO work item ID must be a positive integer.")
+    return str(int(value))
+
+
 def safe_link_url(value):
     """Return a URL only when it is safe to expose as a hyperlink."""
     if not isinstance(value, str) or not value or "\\" in value or any(

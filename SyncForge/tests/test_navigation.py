@@ -137,7 +137,7 @@ class NavigationTests(unittest.TestCase):
             stack.enter_context(patch.object(sync_service.RUNTIME, "config", self.runtime_config))
             stack.enter_context(patch.object(sync_service.RUNTIME, "ledger", ledger))
             stack.enter_context(patch.object(sync_service.RUNTIME, "session", None))
-            stack.enter_context(patch.object(sync_service.jira_client, "find_jira_issues_by_label", return_value=[]))
+            stack.enter_context(patch.object(sync_service.jira_client, "find_jira_issues_by_authoritative_reference", return_value=[]))
             stack.enter_context(patch.object(sync_service, "_get_ado_work_item", return_value=({}, None, item)))
             stack.enter_context(patch.object(sync_service, "_resolve_jira_issue_type", return_value={"id": "1", "name": "Task"}))
             stack.enter_context(patch.object(sync_service.jira_client, "get_jira_issue_create_field_metadata",

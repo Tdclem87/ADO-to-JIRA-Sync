@@ -4,6 +4,7 @@
       "organization_url": "https://dev.azure.com/your-organization-1",
       "sync_description_images": false,
       "jira_issue_type_mappings": {},
+      "jira_associations": [],
       "jira_create_field_defaults": {}
     },
     "ORG2": {

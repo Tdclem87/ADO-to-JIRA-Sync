@@ -4,6 +4,8 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 
+from transforms import normalize_ado_work_item_id
+
 
 class SyncLedger:
     def __init__(self, database_path, audit_dir):
@@ -161,9 +163,9 @@ class SyncLedger:
         rows = self.connection.execute(
             """
             SELECT jira_issue_key, marker FROM created_issues
-            WHERE source_org = ? AND work_item_id = ? AND project_key = ? COLLATE NOCASE
+            WHERE source_org = ? AND ltrim(work_item_id, '0') = ? AND project_key = ? COLLATE NOCASE
             """,
-            (source_org, str(work_item_id), project_key),
+            (source_org, normalize_ado_work_item_id(work_item_id), project_key),
         ).fetchall()
         if len({row["jira_issue_key"].casefold() for row in rows}) > 1:
             raise RuntimeError(
@@ -253,25 +255,31 @@ class SyncLedger:
         work_item_id,
         jira_project,
     ):
-        row = self.connection.execute(
+        rows = self.connection.execute(
             """
             SELECT * FROM jira_creation_claims
-            WHERE source_org = ? AND ado_project = ? AND work_item_id = ?
+            WHERE source_org = ? AND ado_project = ? AND ltrim(work_item_id, '0') = ?
               AND jira_project = ?
             """,
             (
                 source_org,
                 ado_project,
-                str(work_item_id),
+                normalize_ado_work_item_id(work_item_id),
                 jira_project,
             ),
-        ).fetchone()
-        return dict(row) if row is not None else None
+        ).fetchall()
+        if len(rows) > 1:
+            raise RuntimeError(
+                f"Conflicting creation claims for ADO item {work_item_id}; manual review is required."
+            )
+        return dict(rows[0]) if rows else None
 
-    def get_synchronized_work_items(self, source_org, project_key=None):
+    def get_synchronized_work_items(self, source_org, project_key=None, approved_associations=None):
+        if approved_associations and not project_key:
+            raise ValueError("Approved Jira associations require a Jira project key.")
         where = "WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')"
         parameters = [source_org]
-        if project_key:
+        if project_key and not approved_associations:
             where += " AND project_key = ? COLLATE NOCASE"
             parameters.append(project_key)
         rows = self.connection.execute(
@@ -283,9 +291,17 @@ class SyncLedger:
             parameters,
         ).fetchall()
         items = {}
+        approved_ids = {
+            normalize_ado_work_item_id(association["work_item_id"])
+            for association in approved_associations or []
+        }
+        foreign_evidence = set()
 
         def add_mapping(work_item_id, key, jira_issue_key, authoritative=False):
+            work_item_id = normalize_ado_work_item_id(work_item_id)
             if project_key and str(key).casefold() != str(project_key).casefold():
+                if str(work_item_id) in approved_ids:
+                    foreign_evidence.add(str(work_item_id))
                 return
             identity = (str(work_item_id), str(key).casefold())
             entry = items.setdefault(identity, {
@@ -295,6 +311,7 @@ class SyncLedger:
                 "authoritative_keys": set(),
                 "weak_jira_issue_keys": {},
                 "review_required": False,
+                "target_watermarks": {},
             })
             if jira_issue_key:
                 normalized = jira_issue_key.casefold()
@@ -357,7 +374,7 @@ class SyncLedger:
             JOIN (
                 SELECT MAX(id) AS id FROM matching_decisions
                 WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')
-                GROUP BY work_item_id, lower(ado_project)
+                GROUP BY ltrim(work_item_id, '0'), lower(ado_project)
             ) AS latest ON latest.id = m.id
             """,
             (source_org,),
@@ -372,6 +389,10 @@ class SyncLedger:
                 key.rpartition("-")[0] for key in keys
                 if isinstance(key, str) and "-" in key
             }
+            if normalize_ado_work_item_id(row["work_item_id"]) in approved_ids and any(
+                key.casefold() != project_key.casefold() for key in prefixes
+            ):
+                foreign_evidence.add(normalize_ado_work_item_id(row["work_item_id"]))
             if project_key and (not prefixes or any(
                 key.casefold() == project_key.casefold() for key in prefixes
             )):
@@ -387,6 +408,10 @@ class SyncLedger:
                     )
                     if not case_only_match:
                         entry["review_required"] = True
+        for association in approved_associations or []:
+            entry = add_mapping(association["work_item_id"], project_key, None)
+            if entry is not None:
+                entry["approved_association"] = association
         watermark_rows = self.connection.execute(
             """
             SELECT d.work_item_id, d.jira_issue_key, d.decision, d.details_json,
@@ -398,7 +423,7 @@ class SyncLedger:
                 FROM sync_decisions
                 WHERE rtrim(lower(source_org), '/') = rtrim(lower(?), '/')
                   AND event_type = 'queue_watermark'
-                GROUP BY work_item_id, lower(jira_issue_key)
+                GROUP BY ltrim(work_item_id, '0'), lower(jira_issue_key)
             ) AS latest ON latest.id = d.id
             ORDER BY d.id
             """,
@@ -407,7 +432,12 @@ class SyncLedger:
         for row in watermark_rows:
             key, separator, _ = row["jira_issue_key"].rpartition("-")
             if separator:
-                identity = (str(row["work_item_id"]), key.casefold())
+                if (
+                    project_key and key.casefold() != project_key.casefold()
+                    and normalize_ado_work_item_id(row["work_item_id"]) in approved_ids
+                ):
+                    foreign_evidence.add(normalize_ado_work_item_id(row["work_item_id"]))
+                identity = (normalize_ado_work_item_id(row["work_item_id"]), key.casefold())
                 entry = (
                     add_mapping(row["work_item_id"], key, row["jira_issue_key"])
                     if row["decision"] == "completed" or row["was_completed"]
@@ -417,9 +447,14 @@ class SyncLedger:
                     entry = add_mapping(row["work_item_id"], key, None)
                     entry["review_required"] = True
                 if entry is not None:
-                    entry["watermark"] = (
+                    entry["weak_jira_issue_keys"].setdefault(
+                        row["jira_issue_key"].casefold(), row["jira_issue_key"]
+                    )
+                    watermark = (
                         json.loads(row["details_json"]) if row["decision"] == "completed" else None
                     )
+                    entry["watermark"] = watermark
+                    entry["target_watermarks"][row["jira_issue_key"].casefold()] = watermark
 
         pending_rows = self.connection.execute(
             """
@@ -427,7 +462,7 @@ class SyncLedger:
             FROM (
                 SELECT work_item_id, jira_issue_key, status,
                        ROW_NUMBER() OVER (
-                           PARTITION BY work_item_id, event_type, source_id, lower(jira_issue_key)
+                           PARTITION BY ltrim(work_item_id, '0'), event_type, source_id, lower(jira_issue_key)
                            ORDER BY updated_at DESC, rowid DESC
                        ) AS event_rank
                 FROM sync_events
@@ -441,20 +476,49 @@ class SyncLedger:
         ).fetchall()
         for row in pending_rows:
             key, separator, _ = row["jira_issue_key"].rpartition("-")
-            entry = items.get((str(row["work_item_id"]), key.casefold()))
+            if (
+                separator and project_key and key.casefold() != project_key.casefold()
+                and normalize_ado_work_item_id(row["work_item_id"]) in approved_ids
+            ):
+                foreign_evidence.add(normalize_ado_work_item_id(row["work_item_id"]))
+            entry = items.get((normalize_ado_work_item_id(row["work_item_id"]), key.casefold()))
             if separator and entry is not None:
                 entry["watermark"] = None
+                entry["target_watermarks"][row["jira_issue_key"].casefold()] = None
+                entry["weak_jira_issue_keys"].setdefault(
+                    row["jira_issue_key"].casefold(), row["jira_issue_key"]
+                )
 
         results = []
         for entry in items.values():
             keys = entry.pop("jira_issue_keys")
-            entry.pop("authoritative_keys")
+            authoritative_keys = entry.pop("authoritative_keys")
             weak_keys = entry.pop("weak_jira_issue_keys")
-            entry["jira_issue_key"] = next(iter(keys.values())) if len(keys) == 1 else None
-            entry["review_required"] = (
-                entry["review_required"] or len(keys) != 1
-                or bool(set(weak_keys) - set(keys))
-            )
+            target_watermarks = entry.pop("target_watermarks")
+            association = entry.pop("approved_association", None)
+            if association is None:
+                entry["jira_issue_key"] = next(iter(keys.values())) if len(keys) == 1 else None
+                entry["review_required"] = (
+                    entry["review_required"] or len(keys) != 1
+                    or bool(set(weak_keys) - set(keys))
+                )
+            else:
+                approved = association["jira_issue_keys"]
+                known = {key.casefold() for key in approved}
+                excluded = {key.casefold() for key in association["excluded_jira_issue_keys"]}
+                entry["review_required"] = entry["review_required"] or bool(
+                    (set(keys) | set(weak_keys)) - known - excluded
+                ) or bool(authoritative_keys & excluded) or (
+                    entry["work_item_id"] in foreign_evidence
+                )
+                entry["jira_issue_keys"] = approved
+                entry["approved_project"] = association["project"]
+                entry["jira_issue_key"] = approved[0] if len(approved) == 1 else None
+                entry["target_watermarks"] = {
+                    key: target_watermarks.get(key.casefold()) for key in approved
+                }
+                if len(approved) == 1:
+                    entry["watermark"] = entry["target_watermarks"][approved[0]]
             results.append(entry)
         return results
 
@@ -517,10 +581,10 @@ class SyncLedger:
         self.connection.execute(
             """
             DELETE FROM created_issues
-            WHERE source_org = ? AND work_item_id = ? AND project_key = ?
+            WHERE source_org = ? AND ltrim(work_item_id, '0') = ? AND project_key = ?
               AND jira_issue_key = ?
             """,
-            (source_org, str(work_item_id), project_key, jira_issue_key),
+            (source_org, normalize_ado_work_item_id(work_item_id), project_key, jira_issue_key),
         )
         self.connection.commit()
 

@@ -33,6 +33,7 @@ from config import (
     parse_bulk_work_item_ids,
     update_run_state,
     validate_controlled_write,
+    validate_jira_associations,
     terminal_link,
     ANSI_GREEN,
     ANSI_RESET,
@@ -53,6 +54,7 @@ from transforms import (
     get_jira_comment_text,
     jira_comment_matching_text,
     jira_link_node,
+    normalize_ado_work_item_id,
     remove_html_formatting,
     safe_link_url,
 )
@@ -1364,8 +1366,17 @@ def _create_or_reuse_jira_issue(
 ):
     if unattended and not (approved or preview_only):
         raise RuntimeError("Unattended ticket creation requires prior approval.")
+    work_item_id = normalize_ado_work_item_id(work_item_id)
     prefix_config = RUNTIME.config.ado_configs[prefix]
     source_org = prefix_config["organization_url"]
+    associations = validate_jira_associations(
+        prefix, prefix_config.get("jira_associations", [])
+    )
+    if any(entry["work_item_id"] == str(work_item_id) for entry in associations):
+        raise RuntimeError(
+            f"ADO work item {work_item_id} has approved Jira associations; "
+            "select an existing Jira target instead of creating an issue."
+        )
     normalized_prefix = "".join(
         character.lower() for character in prefix if character.isalnum()
     )
@@ -1375,6 +1386,21 @@ def _create_or_reuse_jira_issue(
         source_org.rstrip("/")
         + f"/_workitems/edit/{work_item_id}"
     )
+
+    def find_existing_issues():
+        try:
+            return _unique_jira_keys(jira_client.find_jira_issues_by_authoritative_reference(
+                prefix, label, source_url, jira_api_token,
+            ))
+        except (requests.RequestException, RuntimeError, ValueError) as error:
+            RUNTIME.ledger.record_matching_decision(
+                RUNTIME.run_id, source_org, ado_project, work_item_id,
+                None, "matching_failure", source_url, candidates=[],
+                details={"error": str(error)},
+            )
+            raise RuntimeError(
+                f"Could not verify an existing Jira ticket for ADO work item {work_item_id}: {error}"
+            ) from error
 
     ledger_mapping = RUNTIME.ledger.get_created_issue(
         source_org, work_item_id, prefix
@@ -1403,6 +1429,19 @@ def _create_or_reuse_jira_issue(
                 jira_issue_key = (
                     ledger_mapping["jira_issue_key"] if ledger_mapping else claim["jira_issue_key"]
                 )
+                marker_matches = find_existing_issues()
+                if any(key.casefold() != jira_issue_key.casefold() for key in marker_matches):
+                    candidates = _unique_jira_keys([jira_issue_key, *marker_matches])
+                    RUNTIME.ledger.record_matching_decision(
+                        RUNTIME.run_id, source_org, ado_project, work_item_id,
+                        jira_issue_key, "ambiguous_match", source_url,
+                        candidates=candidates, details={"reason": "creation claim/Jira mapping conflict"},
+                    )
+                    _print_review_required(
+                        "The verified creation claim conflicts with Jira matches; no ticket was created.",
+                        prefix, work_item_id, candidates, multiple=True, unattended=unattended,
+                    )
+                    return None, False
                 if not ledger_mapping and not preview_only:
                     RUNTIME.ledger.save_created_issue(
                         source_org, work_item_id, prefix, jira_issue_key, label,
@@ -1441,6 +1480,7 @@ def _create_or_reuse_jira_issue(
             )
             return None, False
 
+    stale_mapping = None
     if ledger_mapping:
         jira_issue_key = ledger_mapping["jira_issue_key"]
         try:
@@ -1452,15 +1492,7 @@ def _create_or_reuse_jira_issue(
         except requests.HTTPError as error:
             if getattr(error.response, "status_code", None) != 404:
                 raise
-            if not preview_only:
-                RUNTIME.ledger.delete_created_issue(
-                    source_org, work_item_id, prefix, jira_issue_key,
-                )
-                LOGGER.info(
-                    "Removed stale Jira issue mapping %s for ADO work item %s.",
-                    jira_issue_key,
-                    work_item_id,
-                )
+            stale_mapping = jira_issue_key
             ledger_mapping = None
             print(
                 f"Previously linked Jira issue {jira_issue_key} no longer exists; "
@@ -1483,15 +1515,7 @@ def _create_or_reuse_jira_issue(
                 candidates=[jira_issue_key],
                 details={"source": "ledger"},
             )
-            try:
-                marker_matches = jira_client.find_jira_issues_by_label(
-                    prefix,
-                    label,
-                    jira_api_token,
-                )
-            except requests.RequestException:
-                marker_matches = []
-            marker_matches = _unique_jira_keys(marker_matches)
+            marker_matches = find_existing_issues()
             if len(marker_matches) > 1:
                 RUNTIME.ledger.record_matching_decision(
                     RUNTIME.run_id,
@@ -1539,37 +1563,7 @@ def _create_or_reuse_jira_issue(
                 return None, False
             return jira_issue_key, True
 
-    try:
-        existing_issues = jira_client.find_jira_issues_by_label(
-                prefix,
-                label,
-                jira_api_token,
-        )
-        if not existing_issues and RUNTIME.session is not None:
-                existing_issues = jira_client.find_jira_issues_by_authoritative_reference(
-                    prefix,
-                    label,
-                    source_url,
-                    jira_api_token,
-                )
-    except requests.RequestException as error:
-        RUNTIME.ledger.record_matching_decision(
-                RUNTIME.run_id,
-                source_org,
-                ado_project,
-                work_item_id,
-                None,
-                "matching_failure",
-                source_url,
-                candidates=[],
-                details={"error": str(error)},
-        )
-        raise RuntimeError(
-                f"Could not verify an existing Jira ticket for ADO work item "
-                f"{work_item_id}: {error}"
-        ) from error
-
-    existing_issues = _unique_jira_keys(existing_issues)
+    existing_issues = find_existing_issues()
     if len(existing_issues) > 1:
         RUNTIME.ledger.record_matching_decision(
                 RUNTIME.run_id,
@@ -1591,6 +1585,14 @@ def _create_or_reuse_jira_issue(
             unattended=unattended,
         )
         return None, False
+    if stale_mapping and not preview_only:
+        RUNTIME.ledger.delete_created_issue(
+            source_org, work_item_id, prefix, stale_mapping,
+        )
+        LOGGER.info(
+            "Removed stale Jira issue mapping %s for ADO work item %s.",
+            stale_mapping, work_item_id,
+        )
     if existing_issues:
         jira_issue_key = existing_issues[0]
         if ledger_mapping and ledger_mapping["jira_issue_key"].casefold() != jira_issue_key.casefold():
@@ -1642,6 +1644,12 @@ def _create_or_reuse_jira_issue(
                 "through an authoritative ADO reference."
             )
         return jira_issue_key, True
+
+    if isinstance(claim, dict) and not claim.get("jira_issue_key"):
+        raise RuntimeError(
+            f"ADO work item {work_item_id} has an unresolved Jira creation claim; "
+            "manual review is required before creating an issue."
+        )
 
     _, _, ado_work_item = _get_ado_work_item(prefix, work_item_id)
     ado_fields = getattr(ado_work_item, "fields", {}) or {}
@@ -2120,6 +2128,8 @@ def _run_queue_review():
             f"  Classification: {candidate['classification']}; "
             f"reasons: {', '.join(candidate['reason_details']) or 'none'}"
         )
+        for key, state in candidate.get("jira_target_states", {}).items():
+            print(f"  Jira target {key}: {state}")
 
     for error in result["errors"]:
         print_error(f"- Discovery error: {error}")
@@ -2163,15 +2173,42 @@ def _run_queue_review():
     grouped = {}
     for candidate in selected:
         if candidate["classification"] == "TRACKED_UPDATE":
+            targets = candidate.get("jira_issue_keys") or [candidate["jira_issue_key"]]
+            target = targets[0]
+            if len(targets) > 1:
+                eligible = [
+                    key for key in targets
+                    if candidate.get("jira_target_states", {}).get(key) == "TRACKED_UPDATE"
+                ]
+                print(f"Approved Jira targets needing review: {', '.join(eligible)}")
+                choice = get_prompt_input("Select one Jira issue key, or N to skip: ").strip().upper()
+                if choice == "N":
+                    continue
+                if choice not in eligible:
+                    print_error("No approved pending Jira target selected; skipping item.")
+                    continue
+                target = choice
             print(
                 f"\nReviewing tracked ADO item {candidate['work_item_id']} "
-                f"for Jira issue {candidate['jira_issue_key']}."
+                f"for Jira issue {target}."
             )
-            _run_sync_once(target_override={
-                "mode": "sync",
-                "jira_issue_key": candidate["jira_issue_key"],
-                "work_item_ids": [str(candidate["work_item_id"])],
-            })
+            try:
+                _run_sync_once(target_override={
+                    "mode": "sync",
+                    "jira_issue_key": target,
+                    "work_item_ids": [str(candidate["work_item_id"])],
+                })
+            except Exception:
+                try:
+                    _record_decision(
+                        target, "queue_watermark", "invalidated",
+                        source_org=candidate["organization"],
+                        work_item_id=candidate["work_item_id"],
+                        details={"reason": "synchronization_failed"},
+                    )
+                except Exception:
+                    LOGGER.exception("Could not invalidate failed manual synchronization watermark.")
+                raise
             continue
         prefix = candidate["organization_prefix"]
         grouped.setdefault(prefix, []).append(str(candidate["work_item_id"]))
@@ -2247,9 +2284,11 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
     if creating_issue:
         jira_prefix = target["prefix"]
         work_item_inputs = [
-            target["work_item_id"]
-            if "work_item_id" in target
-            else target["work_item_ids"][0]
+            normalize_ado_work_item_id(
+                target["work_item_id"]
+                if "work_item_id" in target
+                else target["work_item_ids"][0]
+            )
         ]
         update_run_state(
             "running",
@@ -2295,11 +2334,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
     LOGGER.info("Validated Jira project prefix %s.", jira_prefix)
 
     if creating_issue:
-        work_item_id = (
-            target["work_item_id"]
-            if "work_item_id" in target
-            else target["work_item_ids"][0]
-        )
+        work_item_id = work_item_inputs[0]
         jira_issue_key, reused_issue = _create_or_reuse_jira_issue(
             jira_prefix,
             work_item_id,
@@ -2346,6 +2381,7 @@ def _run_sync_once(target_override=None, preview_only=False, approved=False, una
     }
     if not creating_issue:
         work_item_inputs = target.get("work_item_ids") or extract_ado_work_item_ids(jira_summary)
+        work_item_inputs = [normalize_ado_work_item_id(item) for item in work_item_inputs]
     LOGGER.info(
         "Found ADO work item ID(s) in Jira summary '%s': %s",
         jira_summary,
@@ -4129,6 +4165,10 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
     for candidate in candidates:
         if candidate["classification"] == "REVIEW_REQUIRED":
             audit["blocked_review"].append(_controlled_scope(candidate))
+        elif len(candidate.get("jira_issue_keys", [])) > 1:
+            audit["skipped_ineligible"].append({
+                **_controlled_scope(candidate), "reason": "manual_multi_target_only",
+            })
         elif candidate["classification"] in {"NEW_CANDIDATE", "TRACKED_UPDATE"} and not (
             _controlled_candidate_allowed(candidate, controlled["allowlist"], RUNTIME.config.ado_configs)
         ):
@@ -4162,6 +4202,7 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
     actionable = [
         candidate for candidate in candidates
         if candidate["classification"] in {"NEW_CANDIDATE", "TRACKED_UPDATE"}
+        and len(candidate.get("jira_issue_keys", [])) <= 1
         and _controlled_candidate_allowed(candidate, controlled["allowlist"], RUNTIME.config.ado_configs)
     ]
     if not actionable:
@@ -4216,6 +4257,8 @@ def run_unattended_monitor(preview_only=True, allow_jira_writes=False):
             if len(matching) != 1:
                 raise RuntimeError("Controlled-write candidate is no longer uniquely eligible.")
             current = matching[0]
+            if len(current.get("jira_issue_keys", [])) > 1:
+                raise RuntimeError("Multi-target associations require manual selection.")
             if current["classification"] in {"UNCHANGED_TRACKED", "EXCLUDED_TERMINAL"}:
                 audit["skipped_ineligible"].append({
                     **_controlled_scope(current), "classification": current["classification"],
